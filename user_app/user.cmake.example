@@ -1,0 +1,19 @@
+# Copy this file to user.cmake to add project-specific build settings.
+# The Studio preview target is "lvgl_preview" (the legacy SDL target is
+# "lvgl_sim"). This file is included from the root CMakeLists.txt.
+
+# Example: extra sources that are not under user_app/
+# target_sources(lvgl_preview PRIVATE
+#     "${CMAKE_CURRENT_LIST_DIR}/extra/screen_home.c"
+# )
+
+# Example: extra include directories
+# target_include_directories(lvgl_preview PRIVATE
+#     "${CMAKE_CURRENT_LIST_DIR}/extra/include"
+# )
+
+# Example: compile definitions used by your UI
+# target_compile_definitions(lvgl_preview PRIVATE
+#     UI_BOARD_REV=2
+#     UI_ENABLE_DEMO_DATA=1
+# )

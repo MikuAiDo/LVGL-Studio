@@ -1,0 +1,17 @@
+"""Knob event values shared with the C template and preview protocol."""
+from __future__ import annotations
+
+EVT_NONE = 0
+EVT_ROTATE_LEFT = 1
+EVT_ROTATE_RIGHT = 2
+EVT_SHORT_PRESS = 3
+EVT_DOUBLE_CLICK = 4
+EVT_LONG_PRESS = 5
+
+EVENT_LABELS = {
+    EVT_ROTATE_LEFT: "EVT_ROTATE_LEFT",
+    EVT_ROTATE_RIGHT: "EVT_ROTATE_RIGHT",
+    EVT_SHORT_PRESS: "EVT_SHORT_PRESS",
+    EVT_DOUBLE_CLICK: "EVT_DOUBLE_CLICK",
+    EVT_LONG_PRESS: "EVT_LONG_PRESS",
+}

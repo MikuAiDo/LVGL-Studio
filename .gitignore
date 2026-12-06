@@ -1,0 +1,24 @@
+# CMake / build output
+build/
+build-*/
+build-debug/
+build-selftest/
+.lvgl-studio/
+dist/
+toolchain/
+compile_commands.json
+
+# Generated preview screenshots
+*.bmp
+*.log
+screenshots/
+
+# Python
+__pycache__/
+*.pyc
+node_modules/
+
+# IDE / editor
+.vscode/
+.idea/
+*.user
