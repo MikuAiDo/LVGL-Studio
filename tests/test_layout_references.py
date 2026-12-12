@@ -40,10 +40,7 @@ class LayoutReferenceTests(unittest.TestCase):
             self.assertEqual(choices.currentItem().data(ASSET_ROLE), self.asset)
             return QDialog.Accepted
 
-        with patch.object(QDialog, "exec", choose), patch.object(QMessageBox, "question", return_value=QMessageBox.No):
-            self.window.library_reference.click()
-        self.assertIsNone(self.page.reference)
-        with patch.object(QDialog, "exec", choose), patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+        with patch.object(QDialog, "exec", choose):
             self.window.library_reference.click()
         ref = self.page.reference
         self.assertNotEqual(self.asset, ref)
@@ -100,6 +97,41 @@ class LayoutReferenceTests(unittest.TestCase):
         image = project.reference_image(project.pages[0])
         self.assertEqual(image.pixelColor(4, 4).getRgb(), (255, 0, 0, 128))
         self.assertTrue(source.is_file())
+
+    def test_adapts_portrait_landscape_and_extreme_images(self):
+        self.page.width = self.page.height = 240
+        for size, bounds in (((480, 240), (0, 60, 240, 180)),
+                             ((120, 240), (60, 0, 180, 240)),
+                             ((1000, 1), (0, 119, 240, 120)),
+                             ((480, 480), (0, 0, 240, 240))):
+            with self.subTest(size=size):
+                source = self.original.with_name(f"design_{size[0]}_{size[1]}.png")
+                Image.new("RGBA", size, (35, 80, 200, 128)).save(source)
+                self.window._use_reference(source)
+                self.assertTrue(self.window.flush())
+                restored = LayoutProject(self.project.workspace)
+                reference = restored.pages[0].reference
+                with Image.open(restored.path_for(reference)) as result:
+                    self.assertEqual(result.size, (240, 240))
+                    self.assertEqual(result.getchannel("A").getbbox(), bounds)
+                    self.assertEqual(result.getpixel((120, 119))[3], 128)
+                with Image.open(source) as original:
+                    self.assertEqual(original.size, size)
+
+    def test_library_image_uses_same_adaptation(self):
+        source = self.original.with_name("wide.png")
+        Image.new("RGB", (400, 200), "red").save(source)
+        asset = self.project.store_raster(source)
+        self.project.assets.append(asset)
+        self.page.width = self.page.height = 240
+        self.window._refresh_assets()
+        self.window._use_library_reference(asset)
+        self.assertTrue(self.window.flush())
+        image = self.project.reference_image(self.page)
+        self.assertEqual((image.width(), image.height()), (240, 240))
+        self.assertEqual(image.pixelColor(120, 30).alpha(), 0)
+        self.assertEqual(image.pixelColor(120, 120).red(), 255)
+        self.assertTrue(self.project.path_for(asset).exists())
 
     def test_standalone_page_size_and_escape(self):
         def configure(dialog):

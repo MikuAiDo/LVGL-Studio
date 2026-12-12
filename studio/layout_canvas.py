@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, replace
 from math import floor
+from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QEvent, QItemSelection, QItemSelectionModel, QMimeData, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QTransform
@@ -18,6 +19,15 @@ from .layout_chart import paint_chart
 ASSET_MIME = "application/x-lvgl-studio-layout-asset"
 ASSET_ROLE = Qt.ItemDataRole.UserRole
 ZOOM_LEVELS = (0.25, 0.5, 1, 2, 3, 4, 8)
+
+
+def _dropped_image_paths(mime):
+    if not mime.hasUrls():
+        return []
+    paths = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+    if not any(Path(path).suffix.lower() in {".png", ".jpg", ".jpeg"} for path in paths):
+        return []
+    return paths
 
 
 class CanvasScrollArea(QScrollArea):
@@ -90,6 +100,7 @@ class CanvasScrollArea(QScrollArea):
 
 class AssetList(QListWidget):
     add_requested = Signal(object)
+    files_dropped = Signal(object)
 
     def select_visible(self):
         selection = QItemSelection()
@@ -131,6 +142,26 @@ class AssetList(QListWidget):
             data.setData(ASSET_MIME, json.dumps(asdict(asset)).encode("utf-8"))
         return data
 
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if _dropped_image_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if _dropped_image_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        paths = _dropped_image_paths(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
 
 class LayoutCanvas(QWidget):
     selected = Signal(int)
@@ -139,6 +170,7 @@ class LayoutCanvas(QWidget):
     move_started = Signal()
     drag_finished = Signal()
     asset_dropped = Signal(object, int, int)
+    files_dropped = Signal(object, int, int)
     cursor_changed = Signal(str)
 
     def __init__(self):
@@ -162,6 +194,7 @@ class LayoutCanvas(QWidget):
         self.zoom = 1
         self._drag_origin: tuple[QPointF, int, int] | None = None
         self._drag_moved = False
+        self._key_move = None
         self.editing_pivot = False
         self._placing_pivot = False
         self.peeking = False
@@ -172,6 +205,7 @@ class LayoutCanvas(QWidget):
         if self.page is not page or reference.isNull():
             self.set_peek(False)
         if self.page is not page or self.selected_index != selected:
+            self._key_move = None
             self._text_color_preview = ""
             self._drag_origin = None
             self.set_pivot_edit(False)
@@ -406,15 +440,17 @@ class LayoutCanvas(QWidget):
         painter.drawPath(path)
         painter.end()
 
-    def _move(self, index: int, x: int, y: int, dragging: bool = False) -> None:
+    def _move(self, index: int, x: int, y: int, dragging: bool = False, *, continued: bool = False) -> bool:
         x = max(-POSITION_LIMIT, min(POSITION_LIMIT, x))
         y = max(-POSITION_LIMIT, min(POSITION_LIMIT, y))
         layer = self.page.layers[index]
         if (layer.x, layer.y) != (x, y):
-            if not dragging or not self._drag_moved:
+            if (not dragging and not continued) or (dragging and not self._drag_moved):
                 self.move_started.emit()
                 self._drag_moved = dragging
             self.moved.emit(index, x, y)
+            return True
+        return False
 
     @property
     def dragging(self):
@@ -503,12 +539,18 @@ class LayoutCanvas(QWidget):
             dx, dy = keys[event.key()]
             step = 10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
             layer = self.page.layers[self.selected_index]
-            self._move(self.selected_index, layer.x + dx * step, layer.y + dy * step)
+            gesture = (event.key(), id(self.page), self.selected_index, id(layer))
+            continued = event.isAutoRepeat() and self._key_move == gesture
+            if self._move(self.selected_index, layer.x + dx * step, layer.y + dy * step,
+                          continued=continued):
+                self._key_move = gesture
             event.accept()
             return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
+        if not event.isAutoRepeat() and self._key_move and event.key() == self._key_move[0]:
+            self._key_move = None
         if event.key() == Qt.Key_Space and self.peeking:
             if not event.isAutoRepeat():
                 self.set_peek(False)
@@ -517,28 +559,38 @@ class LayoutCanvas(QWidget):
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self._key_move = None
         self.set_peek(False)
         super().focusOutEvent(event)
 
     def hideEvent(self, event):
+        self._key_move = None
         self.set_peek(False)
         super().hideEvent(event)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self.page and event.mimeData().hasFormat(ASSET_MIME):
+        if self.page and (event.mimeData().hasFormat(ASSET_MIME) or _dropped_image_paths(event.mimeData())):
             event.acceptProposedAction()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if self.page and self._screen_path().contains(self._device_position(event.position())):
+        supported = event.mimeData().hasFormat(ASSET_MIME) or _dropped_image_paths(event.mimeData())
+        if self.page and supported and self._screen_path().contains(self._device_position(event.position())):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        if self.page is None or not event.mimeData().hasFormat(ASSET_MIME):
+        if self.page is None:
             return
         point = self._device_position(event.position())
         if not self._screen_path().contains(point):
+            return
+        paths = _dropped_image_paths(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths, floor(point.x()), floor(point.y()))
+            event.acceptProposedAction()
+            return
+        if not event.mimeData().hasFormat(ASSET_MIME):
             return
         try:
             asset = Asset(**json.loads(bytes(event.mimeData().data(ASSET_MIME))))

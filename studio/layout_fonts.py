@@ -293,6 +293,30 @@ def _marker(cp):
             or 0x2028 <= cp <= 0x202f or 0x205f <= cp <= 0x206f)
 
 
+def measure_label(layer, chain):
+    """Measure unconstrained text using LVGL's glyph advances and line heights."""
+    primary = chain[0]
+    text = layer.text.partition("\0")[0]
+    lines = re.split(r"\r\n|[\r\n]", text)
+    widths = []
+    for line in lines:
+        width = 0
+        for index, char in enumerate(line):
+            cp = ord(char)
+            if _marker(cp):
+                continue
+            font = next((item for item in chain if item.cmap.get(cp)), None)
+            following = ord(line[index + 1]) if index + 1 < len(line) else 0
+            advance = font.advance(font.cmap[cp], following) if font else primary.height // 2 + 2
+            if advance > 0:
+                width += advance + layer.letter_space
+        if width > 0:
+            width -= layer.letter_space
+        widths.append(max(0, width))
+    height = primary.height * len(lines) + layer.line_space * (len(lines) - 1)
+    return max(widths), max(1, height)
+
+
 def paint_label(painter: QPainter, rect: QRectF, layer, chain) -> None:
     """Positions follow lv_draw_label_iterate_characters and lv_font_fmt_txt's 12.4 advance."""
     primary = chain[0]
@@ -304,7 +328,7 @@ def paint_label(painter: QPainter, rect: QRectF, layer, chain) -> None:
     painter.translate(rect.topLeft())
     painter.setRenderHint(QPainter.Antialiasing, False)
     line_height = primary.height + layer.line_space
-    for row, line in enumerate(re.split(r"[\r\n]", layer.text.partition("\0")[0])):
+    for row, line in enumerate(re.split(r"\r\n|[\r\n]", layer.text.partition("\0")[0])):
         y = row * line_height
         if y >= rect.height() + bleed:
             break
@@ -327,7 +351,7 @@ def paint_label(painter: QPainter, rect: QRectF, layer, chain) -> None:
         if width > 0:
             width -= layer.letter_space
         spare = int(rect.width()) - width
-        origin = {"LEFT": 0, "CENTER": int(spare / 2), "RIGHT": spare}[layer.text_align]
+        origin = {"AUTO": 0, "LEFT": 0, "CENTER": int(spare / 2), "RIGHT": spare}[layer.text_align]
         for offset, font, gid, advance in run:
             x = origin + offset
             if font:

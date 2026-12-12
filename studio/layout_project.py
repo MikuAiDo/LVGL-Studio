@@ -61,6 +61,7 @@ class Layer:
     line_space: int = 0
     color: str = "#ffffff"
     text_align: str = "LEFT"
+    auto_size: bool = False
     pivot_x: int | None = None
     pivot_y: int | None = None
     arc: ArcStyle | None = None
@@ -199,8 +200,9 @@ def widget_code(page: Page, index: int, images) -> str:
         lines = chart_code(obj, parent, layer.chart)
     elif layer.kind == "text":
         lines = [f"lv_obj_t *{obj} = lv_label_create({parent});",
-                 f"lv_obj_remove_style_all({obj});",
-                 f"lv_label_set_long_mode({obj}, LV_LABEL_LONG_CLIP);"]
+                 f"lv_obj_remove_style_all({obj});"]
+        if not layer.auto_size:
+            lines.append(f"lv_label_set_long_mode({obj}, LV_LABEL_LONG_CLIP);")
         # Octal escapes cannot consume subsequent digits in a C string.
         literal = "".join(f"\\{ord(c):03o}" if ord(c) < 32 else
                           '\\\\' if c == '\\' else '\\"' if c == '"' else c for c in layer.text)
@@ -210,15 +212,18 @@ def widget_code(page: Page, index: int, images) -> str:
                           f"lv_obj_set_style_text_font({obj}, &{layer.font_symbol}, 0);"])
         lines.extend([f"lv_obj_set_style_text_color({obj}, lv_color_hex(0x{layer.color[1:]}), 0);",
                       f"lv_obj_set_style_text_letter_space({obj}, {layer.letter_space}, 0);",
-                      f"lv_obj_set_style_text_line_space({obj}, {layer.line_space}, 0);",
-                      f"lv_obj_set_style_text_align({obj}, LV_TEXT_ALIGN_{layer.text_align}, 0);"])
+                      f"lv_obj_set_style_text_line_space({obj}, {layer.line_space}, 0);"])
+        if layer.text_align != "AUTO":
+            lines.append(f"lv_obj_set_style_text_align({obj}, LV_TEXT_ALIGN_{layer.text_align}, 0);")
     else:
         # Individual images retain the existing paste-onto-an-object workflow.
         obj = "img"
         lines = [f"lv_obj_set_parent(img, {parent});"] if layer.parent else []
         lines.append(positioning_code(page, layer, width, height))
     if layer.kind != "image":
-        lines.extend([f"lv_obj_set_size({obj}, {width}, {height});",
+        size_code = ("LV_SIZE_CONTENT, LV_SIZE_CONTENT" if layer.kind == "text" and layer.auto_size
+                     else f"{width}, {height}")
+        lines.extend([f"lv_obj_set_size({obj}, {size_code});",
                       f"lv_obj_align({obj}, LV_ALIGN_{layer.align}, {x}, {y});",
                       f"lv_obj_set_style_opa({obj}, {(layer.opacity * 255 + 50) // 100}, 0);"])
     if not layer.visible:
@@ -260,7 +265,7 @@ class LayoutProject:
             return
         try:
             data = json.loads(self.file.read_text(encoding="utf-8"))
-            if data["version"] not in (1, 2, 3, 4):
+            if data["version"] not in (1, 2, 3, 4, 5):
                 raise ValueError("不支持的布局文件版本")
             assets = [Asset(**asset) for asset in data["assets"]]
             pages = []
@@ -285,6 +290,8 @@ class LayoutProject:
                     raise ValueError("页面配置无效")
                 keys = set()
                 for layer in layers:
+                    if layer.kind != "text" and layer.auto_size:
+                        raise ValueError("自动宽高仅适用于文本")
                     if (layer.pivot_x, layer.pivot_y) != (None, None) and (
                         layer.kind != "image" or any(type(n) is not int or abs(n) > POSITION_LIMIT
                                                      for n in (layer.pivot_x, layer.pivot_y))
@@ -301,7 +308,8 @@ class LayoutProject:
                                        (layer.letter_space, layer.line_space))
                                 or not 1 <= layer.font_size <= 256
                                 or not re.fullmatch(r"#[0-9a-fA-F]{6}", layer.color)
-                                or layer.text_align not in ("LEFT", "CENTER", "RIGHT")
+                                or type(layer.auto_size) is not bool
+                                or layer.text_align not in ("AUTO", "LEFT", "CENTER", "RIGHT")
                                 or layer.font_symbol and not re.fullmatch(r"[A-Za-z_]\w*", layer.font_symbol, re.ASCII)):
                             raise ValueError("文本属性无效")
                     elif layer.kind == "arc":
@@ -312,8 +320,11 @@ class LayoutProject:
                             raise ValueError("图表属性无效")
                     elif layer.kind != "image" or layer.asset is None:
                         raise ValueError("图层类型或素材无效")
-                    if layer.kind != "image" and any(not isinstance(n, int) or not 1 <= n <= 4096
-                                                     for n in (layer.width, layer.height)):
+                    min_width = 0 if layer.kind == "text" and layer.auto_size else 1
+                    max_size = POSITION_LIMIT if layer.kind == "text" and layer.auto_size else 4096
+                    if layer.kind != "image" and (type(layer.width) is not int or type(layer.height) is not int
+                                                  or not min_width <= layer.width <= max_size
+                                                  or not 1 <= layer.height <= max_size):
                         raise ValueError("控件尺寸无效")
                     if (layer.align not in ALIGNMENTS
                             or any(not isinstance(pos, int) or abs(pos) > POSITION_LIMIT
@@ -348,12 +359,18 @@ class LayoutProject:
                     del layer["arc"]
                 if layer["chart"] is None:
                     del layer["chart"]
+                if not layer["auto_size"]:
+                    del layer["auto_size"]
+                else:
+                    version = 5
+                if layer["kind"] == "text" and layer["text_align"] == "AUTO":
+                    version = 5
                 if layer["pivot_x"] is None:
                     del layer["pivot_x"], layer["pivot_y"]
                 if layer["kind"] == "arc" or "pivot_x" in layer:
                     version = max(version, 3)
                 if layer["kind"] == "chart":
-                    version = 4
+                    version = max(version, 4)
                 if layer["kind"] != "image":
                     version = max(version, 2)
                     continue
@@ -477,7 +494,16 @@ class LayoutProject:
         directory = self.directory / ("references" if target_size else "images")
         directory.mkdir(parents=True, exist_ok=True)
         if target_size and image.size != target_size:
-            image = image.resize(target_size, getattr(Image, "Resampling", Image).LANCZOS)
+            width, height = image.size
+            target_width, target_height = target_size
+            if width * target_height >= height * target_width:
+                scaled_size = (target_width, max(1, round(height * target_width / width)))
+            else:
+                scaled_size = (max(1, round(width * target_height / height)), target_height)
+            scaled = image.resize(scaled_size, getattr(Image, "Resampling", Image).LANCZOS)
+            image = Image.new("RGBA", target_size, (0, 0, 0, 0))
+            image.paste(scaled, ((target_width - scaled_size[0]) // 2,
+                                 (target_height - scaled_size[1]) // 2))
         # Keep the original filename for the library, while allowing duplicates.
         destination = directory / uuid4().hex / source.with_suffix(".png").name
         destination.parent.mkdir()

@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QToolButton,
     QTabWidget, QVBoxLayout, QWidget,
@@ -24,7 +26,7 @@ from .layout_project import (
 from .layout_widget_dialog import ContainerDialog, TextInspector
 from .layout_arc_inspector import ArcInspector
 from .layout_chart_inspector import ChartInspector
-from .layout_fonts import FontLibrary
+from .layout_fonts import FontLibrary, measure_label
 from .layout_font_shelf import FontShelf
 from .runtime import resource_root
 from .settings_model import StudioSettings
@@ -90,6 +92,15 @@ class LayoutDialog(QDialog):
         self.page_bar = page_bar = QHBoxLayout()
         for widget in (QLabel("页面"), self.pages, self._button("新建页面…", self._new_page), self.rename):
             page_bar.addWidget(widget)
+        self.page_actions = QToolButton()
+        self.page_actions.setText("页面操作")
+        self.page_actions.setPopupMode(QToolButton.InstantPopup)
+        page_menu = QMenu(self.page_actions)
+        page_menu.addAction("修改页面尺寸和屏形…").triggered.connect(self._edit_page)
+        page_menu.addAction("复制页面").triggered.connect(self._duplicate_page)
+        page_menu.addAction("删除页面…").triggered.connect(self._delete_page)
+        self.page_actions.setMenu(page_menu)
+        page_bar.addWidget(self.page_actions)
         page_bar.addStretch(1)
         self.undo = self._button("撤销", lambda: self._restore_layers(redo=False))
         self.redo = self._button("重做", lambda: self._restore_layers(redo=True))
@@ -121,6 +132,7 @@ class LayoutDialog(QDialog):
         self.canvas.pivot_moved.connect(self._apply_pivot)
         self.canvas.move_started.connect(self._remember_layers)
         self.canvas.asset_dropped.connect(self._add_layer)
+        self.canvas.files_dropped.connect(self._drop_image_files)
         self.peek = QPushButton("按住看原图")
         self.peek.setAutoDefault(False)
         self.peek.setFocusPolicy(Qt.NoFocus)
@@ -133,6 +145,7 @@ class LayoutDialog(QDialog):
         self.canvas.cursor_changed.connect(self.cursor.setText)
         self.scroll = CanvasScrollArea(self.canvas)
         self.zoom = QComboBox()
+        self.zoom.setMinimumWidth(68)
         self.zoom.setAccessibleName("画布倍率")
         self.zoom.setToolTip("Ctrl + 滚轮以鼠标为中心缩放，中键拖动平移画布")
         for factor in ZOOM_LEVELS:
@@ -142,7 +155,9 @@ class LayoutDialog(QDialog):
         self.zoom.currentIndexChanged.connect(lambda: self.scroll.set_canvas_zoom(self.zoom.currentData()))
         self.scroll.zoom_changed.connect(self._sync_zoom)
         self.size_label = QLabel()
+        self.size_label.setMinimumWidth(70)
         canvas_bar = QHBoxLayout()
+        canvas_bar.setSpacing(4)
         canvas_bar.addWidget(self.size_label)
         canvas_bar.addStretch(1)
         canvas_bar.addWidget(self.cursor)
@@ -160,7 +175,7 @@ class LayoutDialog(QDialog):
         canvas_bar.addWidget(fit)
 
         center = QVBoxLayout()
-        canvas_bar.insertWidget(0, self._heading("设备画布"))
+        canvas_bar.insertWidget(0, self._heading("画布"))
         center.addLayout(canvas_bar)
         center.addWidget(self.scroll, 1)
         self.canvas_hint = QLabel()
@@ -173,7 +188,10 @@ class LayoutDialog(QDialog):
         self.assets.setIconSize(QSize(28, 28))
         self.assets.setDragEnabled(True)
         self.assets.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.assets.setAcceptDrops(True)
+        self.assets.viewport().setAcceptDrops(True)
         self.assets.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.assets.files_dropped.connect(self._import_image_files)
         self.assets.itemDoubleClicked.connect(self._add_asset_item)
         self.assets.add_requested.connect(self._add_asset_item)
         self.assets.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -188,7 +206,7 @@ class LayoutDialog(QDialog):
         self.delete_asset = self._button("删除素材…", self._delete_selected_assets)
         self.select_assets = self._button("全选", self.assets.select_visible)
         self.select_assets.setToolTip("选中当前搜索结果（Ctrl+A）；Ctrl 点击逐项选，Shift 点击连续选")
-        self.assets.setToolTip("Ctrl 点击多选，Shift 点击连续选；Ctrl+A 全选当前列表")
+        self.assets.setToolTip("可拖入 PNG/JPG；Ctrl 点击多选，Shift 点击连续选；Ctrl+A 全选当前列表")
         delete_import = QShortcut(QKeySequence("Delete"), self.assets)
         delete_import.setContext(Qt.ShortcutContext.WidgetShortcut)
         delete_import.setAutoRepeat(False)
@@ -448,7 +466,7 @@ class LayoutDialog(QDialog):
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(350)
-        self.save_timer.timeout.connect(self.flush)
+        self.save_timer.timeout.connect(lambda: self.flush(automatic=True))
 
         self.refresh_fonts()
         self._refresh_assets()
@@ -543,7 +561,34 @@ class LayoutDialog(QDialog):
         if references:
             self.references_changed.emit()
 
-    def flush(self) -> bool:
+    def _finish_pending_fields(self):
+        self.text_fields.commit_pending()
+        self.arc_fields.commit_pending()
+        self.chart_fields.commit_pending()
+
+    def flush(self, automatic: bool = False) -> bool:
+        focus = QApplication.focusWidget()
+        if focus is not None and focus is not self and not self.isAncestorOf(focus):
+            focus = None
+        fields = (self.text_fields.color, *self.arc_fields.colors.values(),
+                  self.chart_fields.color, self.chart_fields.values)
+        if automatic and any(field.hasFocus() and field.isModified() for field in fields):
+            if self.retry.isHidden():
+                self.save_status.setText("正在编辑，完成输入后自动保存…")
+            self.save_timer.start(1000)
+            return True
+        while focus is not None and focus is not self:
+            if isinstance(focus, QAbstractSpinBox):
+                if automatic and focus.lineEdit().isModified():
+                    if self.retry.isHidden():
+                        self.save_status.setText("正在编辑，完成输入后自动保存…")
+                    self.save_timer.start(1000)
+                    return True
+                focus.interpretText()
+                break
+            focus = focus.parentWidget()
+        self.save_timer.stop()
+        self._finish_pending_fields()
         self.save_timer.stop()
         if not self.project.dirty and not self.project.pending_image_deletes:
             return True
@@ -581,6 +626,7 @@ class LayoutDialog(QDialog):
         self._select_page()
 
     def _select_page(self, *_args) -> None:
+        self._finish_pending_fields()
         page_id = self.pages.currentData()
         self.page = next((page for page in self.project.pages if page.id == page_id), None)
         if self.page and self.project.active_page != self.page.id:
@@ -613,6 +659,91 @@ class LayoutDialog(QDialog):
             self.page.name = name.strip()
             self.pages.setItemText(self.pages.currentIndex(), self.page.name)
             self._changed(references=True)
+
+    def _duplicate_page(self) -> None:
+        if self.page is None:
+            return
+        original = self.page
+        page = deepcopy(original)
+        page.id = uuid4().hex
+        names = {p.name for p in self.project.pages}
+        page.name = f"{original.name} 副本"
+        number = 2
+        while page.name in names:
+            page.name = f"{original.name} 副本 {number}"
+            number += 1
+        self.project.pages.insert(self.project.pages.index(original) + 1, page)
+        self._refresh_pages(page.id)
+        self._changed(references=True)
+        self._notify("页面已复制")
+
+    def _delete_page(self) -> None:
+        page = self.page
+        if page is None:
+            return
+        answer = QMessageBox.question(
+            self, "删除页面", f"删除页面「{page.name}」及其 {len(page.layers)} 个图层？\n素材库中的图片和字体会保留。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        index = self.project.pages.index(page)
+        self.project.set_reference(page, None)
+        self.project.pages.pop(index)
+        self.undo_history.pop(page.id, None)
+        self.redo_history.pop(page.id, None)
+        self.project.active_page = ""
+        next_page = self.project.pages[min(index, len(self.project.pages) - 1)] if self.project.pages else None
+        self._refresh_pages(next_page.id if next_page else "")
+        self._changed(references=True)
+        self._notify("页面已删除")
+
+    def _edit_page(self) -> None:
+        page = self.page
+        if page is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("页面尺寸和屏形")
+        form = QFormLayout(dialog)
+        width, height = self._spin(1, 4096), self._spin(1, 4096)
+        width.setValue(page.width)
+        height.setValue(page.height)
+        form.addRow("画布宽度 (px)", width)
+        form.addRow("画布高度 (px)", height)
+        shape = QComboBox()
+        for label, value in (("矩形", "square"), ("圆角矩形", "rounded"), ("圆形", "circle")):
+            shape.addItem(label, value)
+        shape.setCurrentIndex(shape.findData(page.shape))
+        form.addRow("屏形", shape)
+        hint = QLabel("底片会适配新尺寸，图层位置保持不变。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        accepted = dialog.exec() == QDialog.Accepted
+        new_size = (width.value(), height.value())
+        new_shape = shape.currentData()
+        dialog.deleteLater()
+        if not accepted or (new_size == (page.width, page.height) and new_shape == page.shape):
+            return
+        reference = page.reference
+        if reference and new_size != (page.width, page.height):
+            try:
+                source = self.project.path_for(reference)
+                reference = self.project.store_raster(source, new_size)
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                QMessageBox.warning(self, "无法调整底片", f"请先重新导入底片。\n{exc}")
+                return
+        if reference != page.reference:
+            self.project.set_reference(page, reference)
+        selected = self._index()
+        page.width, page.height = new_size
+        page.shape = new_shape
+        self.reference = self.project.reference_image(page)
+        self._refresh_reference()
+        self._refresh_layers(selected)
+        self._changed(references=True)
 
     def _import_reference(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "导入底片", "", _RASTER_FILTER)
@@ -674,20 +805,14 @@ class LayoutDialog(QDialog):
             if raster is None:
                 raster = read_raster(source)
             width, height = raster.size
-            dimensions = f"底片 {width}×{height}，设备 {page.width}×{page.height}"
-            if width * page.height != height * page.width:
-                QMessageBox.warning(self, "底片宽高比不匹配", dimensions + "。请裁切后重新导入。")
-                return
-            if (width, height) != (page.width, page.height):
-                answer = QMessageBox.question(self, "等比换算底片", dimensions + "。等比换算后导入？")
-                if answer != QMessageBox.StandardButton.Yes:
-                    return
             reference = self.project.store_raster(
                 source, (page.width, page.height), image=raster)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             QMessageBox.warning(self, "底片读取失败", f"{source.name}\n{exc}")
             return
         self._set_reference(reference)
+        if (width, height) != (page.width, page.height):
+            self._notify(f"底片 {width}×{height} 已等比居中适配 {page.width}×{page.height}")
 
     def _remove_reference(self) -> None:
         if self.page and self.page.reference and QMessageBox.question(
@@ -705,7 +830,7 @@ class LayoutDialog(QDialog):
     def _refresh_reference(self) -> None:
         page = self.page
         self.reference_strip.setVisible(bool(page and page.reference))
-        for widget in (self.rename, self.reference_button, self.library_reference):
+        for widget in (self.rename, self.page_actions, self.reference_button, self.library_reference):
             widget.setEnabled(page is not None)
         for widget in (self.reference_visible, self.reference_on_top, self.opacity_title,
                        self.opacity, self.opacity_label, self.peek):
@@ -935,6 +1060,9 @@ class LayoutDialog(QDialog):
 
     def _import_assets(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "导入素材", "", _RASTER_FILTER)
+        self._import_image_files(paths)
+
+    def _import_image_files(self, paths):
         imported, errors = [], []
         for path in map(Path, paths):
             try:
@@ -965,6 +1093,12 @@ class LayoutDialog(QDialog):
             self._changed()
         if errors:
             QMessageBox.warning(self, "素材导入失败", "\n".join(errors))
+        return imported
+
+    def _drop_image_files(self, paths, x, y):
+        for index, asset in enumerate(self._import_image_files(paths)):
+            if asset in self.images:
+                self._add_layer(asset, x + index * 8, y + index * 8)
 
     def _add_asset_item(self, item: QListWidgetItem) -> None:
         if item.data(ASSET_ROLE) not in self.images:
@@ -978,7 +1112,7 @@ class LayoutDialog(QDialog):
             area = parent or self.page
             self._append_layer(Layer(asset, area.width // 2 - image.width() // 2,
                                      area.height // 2 - image.height() // 2,
-                                     parent=parent.key if parent else ""))
+                                     align="CENTER", parent=parent.key if parent else ""))
 
     def _insertion_parent(self):
         index = self._index()
@@ -992,9 +1126,11 @@ class LayoutDialog(QDialog):
                        if layer.kind == "container" and layer.visible and layer.opacity
                        and layer.x <= x < layer.x + layer.width and layer.y <= y < layer.y + layer.height), None)
         self._append_layer(Layer(asset, x - parent.x if parent else x,
-                                 y - parent.y if parent else y, parent=parent.key if parent else ""))
+                                 y - parent.y if parent else y, align="CENTER",
+                                 parent=parent.key if parent else ""))
 
     def _append_layer(self, layer):
+        self._finish_pending_fields()
         self._remember_layers()
         self.page.layers.append(layer)
         self._refresh_layers(len(self.page.layers) - 1)
@@ -1045,7 +1181,8 @@ class LayoutDialog(QDialog):
         else:
             font = self.canvas.fonts.resolve(font_symbol)[0] if font_symbol else None
             layer = Layer(kind=kind, text=(font.sample() or "文本") if font else "文本",
-                          font_symbol=font_symbol, parent=parent.key if parent else "",
+                          font_symbol=font_symbol, auto_size=True, text_align="AUTO",
+                          parent=parent.key if parent else "",
                           width=min(area.width, 120), height=min(area.height, max(24, font.height if font else 0)))
         if kind == "container":
             dialog = ContainerDialog(layer, self)
@@ -1054,6 +1191,9 @@ class LayoutDialog(QDialog):
             layer = dialog.layer
         layer.x = area.width // 2 - layer.width // 2
         layer.y = area.height // 2 - layer.height // 2
+        layer.align = "CENTER"
+        if kind == "text":
+            self._resize_auto_text(self.page, layer)
         self._append_layer(layer)
         if kind == "text":
             self.text_fields.content.setFocus()
@@ -1081,6 +1221,7 @@ class LayoutDialog(QDialog):
         self.canvas.fonts = FontLibrary(self.project.workspace, settings.lvgl_source_dir(resource_root()),
                                         "lv_font_" + settings.lvgl.default_font)
         self.font_shelf.reload(self.canvas.fonts)
+        self._remeasure_texts()
         self.canvas.update()
 
     def _refresh_library_tab(self):
@@ -1091,8 +1232,60 @@ class LayoutDialog(QDialog):
             self._refresh_assets()
 
     def _fonts_changed(self):
+        self._remeasure_texts()
         self.canvas.update()
         self._refresh_inspector()
+
+    def _resize_auto_text(self, page, layer):
+        try:
+            chain = self.canvas.fonts.resolve(layer.font_symbol)
+            width, height = measure_label(layer, chain)
+        except ValueError:
+            return False
+        if width > POSITION_LIMIT or height > POSITION_LIMIT:
+            return False
+        if (width, height) == (layer.width, layer.height):
+            return True
+        offset = alignment_offset(page, layer, layer.width, layer.height)
+        old_width, old_height = layer.width, layer.height
+        layer.width, layer.height = width, height
+        updated = alignment_offset(page, layer, width, height)
+        x = layer.x + offset[0] - updated[0]
+        y = layer.y + offset[1] - updated[1]
+        if abs(x) > POSITION_LIMIT or abs(y) > POSITION_LIMIT:
+            layer.width, layer.height = old_width, old_height
+            return False
+        layer.x, layer.y = x, y
+        return True
+
+    def _remeasure_texts(self):
+        changed = False
+        for page in self.project.pages:
+            for layer in page.layers:
+                if layer.kind == "text" and layer.auto_size:
+                    previous = (layer.x, layer.y, layer.width, layer.height)
+                    self._resize_auto_text(page, layer)
+                    changed |= previous != (layer.x, layer.y, layer.width, layer.height)
+        if changed:
+            self._changed()
+
+    def _auto_text_ready(self, layer):
+        if layer.kind != "text" or not layer.auto_size:
+            return True
+        try:
+            size = measure_label(layer, self.canvas.fonts.resolve(layer.font_symbol))
+        except ValueError:
+            return False
+        return size == (layer.width, layer.height)
+
+    def _refresh_text_readiness(self, layer):
+        ready = self._auto_text_ready(layer)
+        self.copy_coords.setEnabled(ready)
+        self.copy_code.setEnabled(ready)
+        message = self.canvas.fonts.describe(layer.font_symbol, layer.text)
+        if not ready:
+            message += " · 自动宽高不可计算，请检查字体和内容长度"
+        self.text_fields.metrics.setText(message)
 
     def _use_font(self, symbol):
         index = self._index()
@@ -1157,6 +1350,9 @@ class LayoutDialog(QDialog):
             return
         target.setdefault(self.page.id, deque(maxlen=60)).append(self._snapshot())
         self.page.layers, selected = source[self.page.id].pop()
+        for layer in self.page.layers:
+            if layer.kind == "text" and layer.auto_size:
+                self._resize_auto_text(self.page, layer)
         self._refresh_layers(selected)
         self._changed()
         self.canvas.setFocus()
@@ -1198,6 +1394,7 @@ class LayoutDialog(QDialog):
         self.details_scroll.verticalScrollBar().setValue(0)
 
     def _canvas_select(self, index: int) -> None:
+        self._finish_pending_fields()
         row = next((r for r in range(self.layers.count())
                     if self.layers.item(r).data(ASSET_ROLE) == index), -1)
         self.layers.setCurrentRow(row)
@@ -1266,6 +1463,23 @@ class LayoutDialog(QDialog):
         if key != "text" or not self.typing_timer.isActive():
             self._remember_layers()
         setattr(layer, key, value)
+        if key == "auto_size" and not value:
+            layer.width = max(1, min(layer.width, 4096))
+            layer.height = max(1, min(layer.height, 4096))
+        if layer.auto_size and key in ("auto_size", "text", "font_symbol", "letter_space", "line_space"):
+            self._resize_auto_text(self.page, layer)
+        if key in ("auto_size", "text", "font_symbol", "letter_space", "line_space"):
+            for name in ("width", "height"):
+                field = self.text_fields.numbers[name]
+                with QSignalBlocker(field):
+                    field.setRange(0 if name == "width" and layer.auto_size else 1,
+                                   POSITION_LIMIT if layer.auto_size else 4096)
+                    field.setEnabled(not layer.auto_size)
+                    field.setValue(getattr(layer, name))
+            with QSignalBlocker(self.x), QSignalBlocker(self.y):
+                self.x.setValue(layer.x)
+                self.y.setValue(layer.y)
+            self._show_geometry(layer)
         if key == "text":
             self.typing_timer.start()
             with QSignalBlocker(self.layers):
@@ -1279,6 +1493,7 @@ class LayoutDialog(QDialog):
             self.text_fields.show_color(value)
         elif key in ("width", "height"):
             self._show_geometry(layer)
+        self._refresh_text_readiness(layer)
         self.canvas.update()
         self._changed()
 
@@ -1368,7 +1583,7 @@ class LayoutDialog(QDialog):
         if not self.page:
             self.canvas_hint.setText("")
         elif not self.page.layers:
-            self.canvas_hint.setText("从素材库拖入图片，或双击素材放到画布中心。")
+            self.canvas_hint.setText("拖入素材库或文件夹中的图片，或双击素材放到画布中心。")
         elif layer is None:
             self.canvas_hint.setText("点击画布中的素材或右侧图层，即可编辑属性。")
         elif self.canvas.editing_pivot:
@@ -1415,8 +1630,12 @@ class LayoutDialog(QDialog):
                 self.parent_box.addItem(f"{group.name} · {group.key}", group.key)
             if layer:
                 self.parent_box.setCurrentIndex(self.parent_box.findData(layer.parent))
-        self.copy_coords.setEnabled(valid)
-        self.copy_code.setEnabled(valid)
+        ready = bool(layer and self._auto_text_ready(layer))
+        self.copy_coords.setEnabled(valid and ready)
+        self.copy_code.setEnabled(valid and ready)
+        if is_text and not ready:
+            self.text_fields.metrics.setText(
+                self.text_fields.metrics.text() + " · 自动宽高不可计算，请检查字体和内容长度")
         if layer:
             with (QSignalBlocker(self.x), QSignalBlocker(self.y), QSignalBlocker(self.scale),
                   QSignalBlocker(self.layer_opacity), QSignalBlocker(self.rotation),
@@ -1517,6 +1736,11 @@ class LayoutDialog(QDialog):
             for child in self.page.layers
         ):
             self._notify("page 中有缺失图片，请先重新关联素材。")
+            return
+        if layer.kind == "container" and any(
+                child.parent == layer.key and not self._auto_text_ready(child)
+                for child in self.page.layers):
+            self._notify("page 中的文本无法计算自动宽高，请检查字体和内容长度。")
             return
         QApplication.clipboard().setText(
             widget_code(self.page, self._index(), self.images))

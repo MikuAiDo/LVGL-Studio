@@ -1,5 +1,9 @@
-# LVGL Studio Windows 便携版
+# LVGL Studio v1.1.0
 
-下载并解压 LVGL_Studio_Windows_x64.zip，运行 LVGL_Studio.exe。
+Windows 便携版请下载 LVGL_Studio_Windows_x64.zip，解压后运行 LVGL_Studio.exe。
 
-本版提供设计底片对齐、图片和 LVGL 字体素材库、page 容器、文本、圆弧、折线图、坐标和 LVGL 语句复制。完整使用方法见压缩包中的 README_PORTABLE.md。
+本次更新包含底片自动适配、文本自动宽高和中心定位基准。页面支持修改尺寸和屏形、复制及删除，PNG/JPG 可以从资源管理器拖入素材库或画布。
+
+字体库增加多选、搜索计数和右键操作。连续方向键移动可一次撤销。保存和关闭时会提交正在编辑的坐标，颜色或折线数据无效时会恢复编辑前的值。
+
+详细使用方法见压缩包中的 README_PORTABLE.md。

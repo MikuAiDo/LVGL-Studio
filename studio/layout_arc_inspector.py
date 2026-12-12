@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QFormLayout, QHBoxLayout, QLineEdit,
     QPushButton, QSizePolicy, QSlider, QSpinBox, QWidget,
 )
-from .layout_colors import parse_color
+from .layout_colors import ColorInput
 
 
 class ArcInspector(QWidget):
@@ -16,6 +16,7 @@ class ArcInspector(QWidget):
         self.loading = False
         self._images = None
         self._missing = None
+        self._layer = None
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(4)
@@ -54,14 +55,10 @@ class ArcInspector(QWidget):
              number("indicator_width", "指示弧宽度", 1, 4096))
         self.colors = {}
         self.swatches = {}
-        self._editing_color = None
         for key, label in (("track_color", "轨道颜色"), ("indicator_color", "指示颜色")):
             row = QHBoxLayout()
-            field = QLineEdit()
-            field.setPlaceholderText("#RRGGBB 或 RGB")
-            field.setToolTip("输入 #RRGGBB、0xff, 0xff, 0xff 或 255, 255, 255")
-            field.textEdited.connect(lambda text, k=key: self._color_text(k, text))
-            field.editingFinished.connect(lambda k=key: self._finish_color(k))
+            field = ColorInput()
+            field.color_edited.connect(lambda color, k=key: self._edit(k, color))
             button = QPushButton()
             button.setFixedWidth(34)
             button.setAutoDefault(False)
@@ -93,30 +90,20 @@ class ArcInspector(QWidget):
         if not self.loading:
             self.edited.emit(key, value)
 
-    def _color_text(self, key, text):
-        color = parse_color(text)
-        if color:
-            self._editing_color = key
-            try:
-                self._edit(key, color)
-            finally:
-                self._editing_color = None
-
-    def _finish_color(self, key):
-        # An incomplete hex entry never replaces the last valid model color.
-        self.colors[key].setText(self.swatches[key].property("color"))
-
     def _choose_color(self, key):
         color = QColorDialog.getColor(QColor(self.swatches[key].property("color")), self)
         if color.isValid():
             self._edit(key, color.name())
 
-    def update_color(self, key, value):
-        if self._editing_color != key:
-            self.colors[key].setText(value)
+    def update_color(self, key, value, *, reset=False):
+        self.colors[key].set_color(value, reset=reset)
         button = self.swatches[key]
         button.setProperty("color", value)
         button.setStyleSheet(f"background-color: {value}; border: 1px solid #98aaa2;")
+
+    def commit_pending(self):
+        for field in self.colors.values():
+            field.commit_pending()
 
     def update_range(self, style):
         fields = self.numbers
@@ -133,6 +120,8 @@ class ArcInspector(QWidget):
     def load(self, layer, images):
         self.loading = True
         try:
+            changed = self._layer is not layer
+            self._layer = layer
             self.name.setText(layer.name)
             self.update_range(layer.arc)
             for key in ("start", "end", "track_width", "indicator_width"):
@@ -140,7 +129,7 @@ class ArcInspector(QWidget):
             self.numbers["width"].setValue(layer.width)
             self.numbers["height"].setValue(layer.height)
             for key in self.colors:
-                self.update_color(key, getattr(layer.arc, key))
+                self.update_color(key, getattr(layer.arc, key), reset=changed)
             self.rounded.setChecked(layer.arc.rounded)
             missing = layer.asset if layer.asset not in images else None
             if self._images is not images or self._missing != missing:

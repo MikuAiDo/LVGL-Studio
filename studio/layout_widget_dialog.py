@@ -5,12 +5,12 @@ import re
 from PySide6.QtCore import QEvent, QRegularExpression, Qt, Signal
 from PySide6.QtGui import QColor, QRegularExpressionValidator
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .layout_project import Layer
-from .layout_colors import parse_color
+from .layout_colors import ColorInput
 
 
 class ContainerDialog(QDialog):
@@ -81,12 +81,8 @@ class TextInspector(QWidget):
         self.metrics.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         form.addRow(self.metrics)
 
-        self.color = QLineEdit()
-        self.color.setPlaceholderText("#RRGGBB 或 RGB")
-        self.color.setToolTip("输入 #RRGGBB、0xff, 0xff, 0xff 或 255, 255, 255")
-        self._editing_color = False
-        self.color.textEdited.connect(self._color_edited)
-        self.color.editingFinished.connect(self._restore_color)
+        self.color = ColorInput()
+        self.color.color_edited.connect(lambda color: self._edit("color", color))
         self.swatch = QPushButton()
         self.swatch.setFixedWidth(34)
         self.swatch.setAutoDefault(False)
@@ -98,6 +94,10 @@ class TextInspector(QWidget):
         form.addRow("文字颜色", colors)
 
         self.numbers = {}
+        self.auto_size = QCheckBox("自动宽高")
+        self.auto_size.setToolTip("根据文字和 LVGL 字体计算尺寸")
+        self.auto_size.toggled.connect(lambda checked: self._edit("auto_size", checked))
+        form.addRow("文本尺寸", self.auto_size)
         for label, fields, minimum, maximum in (
             ("字距 / 行距", (("letter_space", "字距增量"), ("line_space", "行距增量")), -256, 256),
             ("宽 / 高", (("width", "文本框宽度"), ("height", "文本框高度")), 1, 4096),
@@ -116,7 +116,7 @@ class TextInspector(QWidget):
             form.addRow(label, row)
 
         self.text_align = QComboBox()
-        for title, value in (("左对齐", "LEFT"), ("居中", "CENTER"), ("右对齐", "RIGHT")):
+        for title, value in (("左对齐", "LEFT"), ("居中", "CENTER"), ("右对齐", "RIGHT"), ("自动（默认）", "AUTO")):
             self.text_align.addItem(title, value)
         self.text_align.currentIndexChanged.connect(lambda: self._edit("text_align", self.text_align.currentData()))
         form.addRow("框内对齐", self.text_align)
@@ -136,19 +136,6 @@ class TextInspector(QWidget):
         if not self._loading and self._layer is not None:
             self.edited.emit(key, value)
 
-    def _color_edited(self, value):
-        color = parse_color(value)
-        if color:
-            self._editing_color = True
-            try:
-                self._edit("color", color)
-            finally:
-                self._editing_color = False
-
-    def _restore_color(self):
-        if self._layer is not None:
-            self.color.setText(self._layer.color)
-
     def _choose_color(self):
         layer = self._layer
         picker = QColorDialog(QColor(layer.color), self)
@@ -162,15 +149,18 @@ class TextInspector(QWidget):
             self.preview_color.emit("")
             picker.deleteLater()
 
-    def show_color(self, value):
-        if not self._editing_color and self.color.text().lower() != value.lower():
-            self.color.setText(value)
+    def show_color(self, value, *, reset=False):
+        self.color.set_color(value, reset=reset)
         self.swatch.setStyleSheet(f"background-color: {value}; border: 1px solid #98aaa2;")
+
+    def commit_pending(self):
+        self.color.commit_pending()
 
     def load(self, layer, fonts):
         self._loading = True
         try:
-            if self._layer is not layer or self.content.toPlainText() != layer.text:
+            changed = self._layer is not layer
+            if changed or self.content.toPlainText() != layer.text:
                 self.content.setPlainText(layer.text)
             self._layer = layer
             choices = ("", *sorted(fonts.files))
@@ -183,8 +173,13 @@ class TextInspector(QWidget):
                 self.font_symbol.lineEdit().setCursorPosition(0)
             self.font_symbol.setToolTip(layer.font_symbol or "继承父字体")
             self.metrics.setText(fonts.describe(layer.font_symbol, layer.text))
-            self.show_color(layer.color)
+            self.show_color(layer.color, reset=changed)
+            self.auto_size.setChecked(layer.auto_size)
             for key, field in self.numbers.items():
+                if key in ("width", "height"):
+                    field.setRange(0 if key == "width" and layer.auto_size else 1,
+                                   32767 if layer.auto_size else 4096)
+                    field.setEnabled(not layer.auto_size)
                 field.setValue(getattr(layer, key))
             self.text_align.setCurrentIndex(self.text_align.findData(layer.text_align))
         finally:

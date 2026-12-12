@@ -1,15 +1,33 @@
 """Workspace font browser for the layout editor."""
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .layout_fonts import paint_label
 from .layout_project import Layer
+
+
+class FontList(QListWidget):
+    def select_visible(self):
+        selection = QItemSelection()
+        for row in range(self.count()):
+            if not self.item(row).isHidden():
+                index = self.model().index(row, 0)
+                selection.select(index, index)
+        self.selectionModel().select(selection, QItemSelectionModel.ClearAndSelect)
+        self.setFocus()
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.SelectAll):
+            self.select_visible()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class FontShelf(QWidget):
@@ -27,11 +45,19 @@ class FontShelf(QWidget):
         self.search.setPlaceholderText("搜索字体符号或文件名")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
-        layout.addWidget(self.search)
-        self.list = QListWidget()
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.search, 1)
+        self.count = QLabel()
+        self.count.setObjectName("LayoutCaption")
+        search_row.addWidget(self.count)
+        layout.addLayout(search_row)
+        self.list = FontList()
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list.itemSelectionChanged.connect(self._selection)
         self.list.itemActivated.connect(lambda *_: self.apply.click())
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._context_menu)
+        self.list.setToolTip("Ctrl 点击多选，Shift 点击连续选择，Ctrl+A 选中当前搜索结果；右键查看操作")
         self.search.returnPressed.connect(lambda: self.apply.click())
         layout.addWidget(self.list, 1)
         self.preview = QLabel()
@@ -62,6 +88,7 @@ class FontShelf(QWidget):
 
     def reload(self, fonts, preferred=None):
         self.fonts = fonts
+        selected = {item.text() for item in self._selected()} if preferred is None else set()
         current = self.list.currentItem()
         preferred = preferred or (current.text() if current else "")
         with QSignalBlocker(self.list):
@@ -71,12 +98,14 @@ class FontShelf(QWidget):
                 item = QListWidgetItem(name, self.list)
                 item.setToolTip(str(path))
                 if name == preferred:
-                    self.list.setCurrentItem(item)
+                    self.list.setCurrentItem(item, QItemSelectionModel.NoUpdate)
+                item.setSelected(name in selected or not selected and name == preferred)
         self._filter()
 
     def _filter(self):
         query = self.search.text().strip().casefold()
         first = None
+        visible_count = 0
         with QSignalBlocker(self.list):
             for row in range(self.list.count()):
                 item = self.list.item(row)
@@ -84,12 +113,42 @@ class FontShelf(QWidget):
                 item.setHidden(not visible)
                 if not visible:
                     item.setSelected(False)
-                elif first is None:
-                    first = item
+                else:
+                    visible_count += 1
+                    if first is None:
+                        first = item
             if first and not self._selected():
                 self.list.setCurrentItem(first)
                 first.setSelected(True)
+        self.count.setText(f"{visible_count} / {self.list.count()}" if query else str(self.list.count()))
         self._selection()
+
+    def _context_menu(self, pos):
+        item = self.list.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.list.setCurrentItem(item, QItemSelectionModel.ClearAndSelect)
+        menu = QMenu(self.list)
+        apply = menu.addAction(self.apply.text())
+        apply.setEnabled(self.apply.isEnabled())
+        copy = menu.addAction("复制字体符号")
+        copy.setEnabled(len(self._selected()) == 1)
+        menu.addSeparator()
+        select_all = menu.addAction("全选当前结果")
+        remove = menu.addAction(self.remove.text())
+        remove.setEnabled(self.remove.isEnabled())
+        choice = menu.exec(self.list.viewport().mapToGlobal(pos))
+        if choice is apply:
+            self.apply.click()
+        elif choice is copy:
+            QApplication.clipboard().setText(item.text())
+            self.feedback.emit("字体符号已复制")
+        elif choice is select_all:
+            self.list.select_visible()
+        elif choice is remove:
+            self._remove()
+        menu.deleteLater()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -157,10 +216,27 @@ class FontShelf(QWidget):
         if not files:
             return
         names = sorted(n for n, p in self.fonts.imports.items() if p in files)
+        removed_fonts = set()
+        for name in names:
+            try:
+                removed_fonts.add(self.fonts.resolve(name)[0])
+            except ValueError:
+                pass
         used_on = []
         for page in self.project.pages:
-            count = sum(layer.kind == "text" and (layer.font_symbol or self.fonts.default) in names
-                        for layer in page.layers)
+            count = 0
+            for layer in page.layers:
+                if layer.kind != "text":
+                    continue
+                symbol = layer.font_symbol or self.fonts.default
+                if symbol in names:
+                    count += 1
+                    continue
+                try:
+                    if removed_fonts.intersection(self.fonts.resolve(symbol)):
+                        count += 1
+                except ValueError:
+                    continue
             if count:
                 used_on.append(f"「{page.name}」{count} 个文本")
         impact = "\n当前使用：" + "、".join(used_on) if used_on else ""

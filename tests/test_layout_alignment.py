@@ -103,6 +103,7 @@ class LayoutWindowTests(unittest.TestCase):
                 d._new_widget("text")
                 self.app.processEvents()
                 editor = d.text_fields
+                editor.auto_size.setChecked(False)
                 layer = page.layers[0]
                 original = layer.x, layer.y
                 history = len(d.undo_history[page.id])
@@ -184,6 +185,7 @@ class LayoutWindowTests(unittest.TestCase):
                     dialog._new_widget("container")
                 dialog._new_widget("text")
                 editor = dialog.text_fields
+                editor.auto_size.setChecked(False)
                 editor.content.setPlainText('时间 "12:30"\n20 g')
                 editor.color.selectAll()
                 QTest.keyClicks(editor.color, "#fefe80")
@@ -388,12 +390,17 @@ class LayoutWindowTests(unittest.TestCase):
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(first), "")):
                 dialog.reference_button.click()
             item = dialog.page.reference
-            for path in (invalid, damaged):
-                with (patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")),
-                      patch.object(QMessageBox, "warning") as warning):
-                    dialog.reference_button.click()
-                    warning.assert_called_once()
-                    self.assertEqual(dialog.page.reference, item)
+            with (patch.object(QFileDialog, "getOpenFileName", return_value=(str(damaged), "")),
+                  patch.object(QMessageBox, "warning") as warning):
+                dialog.reference_button.click()
+                warning.assert_called_once()
+                self.assertEqual(dialog.page.reference, item)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(invalid), "")):
+                dialog.reference_button.click()
+            self.assertEqual(dialog.reference.pixelColor(120, 0).alpha(), 0)
+            self.assertEqual(dialog.reference.pixelColor(120, 120).alpha(), 255)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(first), "")):
+                dialog.reference_button.click()
 
             with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(first)], "")):
                 dialog._import_assets()
