@@ -70,8 +70,17 @@ def _decode(fields: dict[str, str], data: bytes) -> tuple[Image.Image, bool]:
     return color, premultiplied
 
 
+def _image_source(path: Path) -> str:
+    return _COMMENT.sub("", path.read_text(encoding="utf-8-sig", errors="replace"))
+
+
+def has_c_image(path: Path) -> bool:
+    """Recognize a library file when copying a project without decoding the pixel data."""
+    return bool(_DESCRIPTOR.search(_image_source(path)))
+
+
 def read_c_images(path: Path) -> tuple[dict[str, QImage], list[str]]:
-    source = _COMMENT.sub("", path.read_text(encoding="utf-8-sig", errors="replace"))
+    source = _image_source(path)
     arrays = dict(_ARRAY.findall(source))
     images, errors = {}, []
     for name, body in _DESCRIPTOR.findall(source):
@@ -90,11 +99,14 @@ def read_c_images(path: Path) -> tuple[dict[str, QImage], list[str]]:
     return images, errors
 
 
+def project_image_files(workspace: Path) -> list[Path]:
+    return sorted(path for folder in ("assets/images", "ui/img")
+                  for path in (workspace / folder).rglob("*.c"))
+
+
 def scan_c_images(project: LayoutProject) -> tuple[dict[Asset, QImage], list[str]]:
     images, errors = {}, []
-    paths = (path for folder in ("assets/images", "ui/img")
-             for path in (project.workspace / folder).rglob("*.c"))
-    for path in sorted(paths):
+    for path in project_image_files(project.workspace):
         relative = path.relative_to(project.workspace).as_posix()
         try:
             decoded, problems = read_c_images(project.path_for(Asset(relative)))

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QIODevice, QRectF, QSaveFile
+from PySide6.QtCore import QIODevice, QLockFile, QRectF, QSaveFile
 from PySide6.QtGui import QImage, QTransform
 
 from .layout_arc import ArcStyle, arc_code
@@ -258,13 +260,16 @@ class LayoutProject:
         self.active_page = ""
         self.load_error = ""
         self.dirty = False
+        self._revision: bytes | None = None
         self._load()
 
     def _load(self) -> None:
         if not self.file.is_file():
             return
         try:
-            data = json.loads(self.file.read_text(encoding="utf-8"))
+            raw = self.file.read_bytes()
+            self._revision = sha256(raw).digest()
+            data = json.loads(raw.decode("utf-8"))
             if data["version"] not in (1, 2, 3, 4, 5):
                 raise ValueError("不支持的布局文件版本")
             assets = [Asset(**asset) for asset in data["assets"]]
@@ -347,10 +352,32 @@ class LayoutProject:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.load_error = f"无法读取 {self.file}\n{exc}"
 
-    def save(self) -> None:
+    @contextmanager
+    def _write_access(self):
+        """Serialize commits and reject stale editors, including first-save races."""
         if self.load_error:
             raise OSError(self.load_error)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if self._revision is None:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(self.file) + ".lock")
+        if not lock.tryLock(100):
+            raise OSError("无法锁定项目文件，请检查保存位置、写入权限或稍后重试。")
+        try:
+            try:
+                revision = sha256(self.file.read_bytes()).digest()
+            except FileNotFoundError:
+                revision = None
+            if revision != self._revision:
+                raise OSError("项目文件已被其他窗口修改或移动。请使用「项目另存为」保留当前编辑。")
+            yield
+        finally:
+            lock.unlock()
+
+    def save(self) -> None:
+        with self._write_access():
+            self._write_layout()
+
+    def _write_layout(self) -> None:
         pages = [asdict(page) for page in self.pages]
         version = 1
         for record in pages:
@@ -395,6 +422,7 @@ class LayoutProject:
             raise OSError(output.errorString())
         if not output.commit():
             raise OSError(output.errorString())
+        self._revision = sha256(payload).digest()
         self.dirty = False
 
     def _owned_image_path(self, relative: str) -> Path | None:
@@ -452,6 +480,10 @@ class LayoutProject:
     def finish_image_deletes(self) -> None:
         if not self.pending_image_deletes:
             return
+        with self._write_access():
+            self._clean_images()
+
+    def _clean_images(self) -> None:
         referenced = set(self.assets)
         for page in self.pages:
             if page.reference:
@@ -474,7 +506,7 @@ class LayoutProject:
                     first_error = exc
         pending, self.pending_image_deletes = self.pending_image_deletes, remaining
         try:
-            self.save()
+            self._write_layout()
         except OSError:
             self.pending_image_deletes = pending
             raise

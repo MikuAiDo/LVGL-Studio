@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from PIL import Image
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -36,6 +36,7 @@ _RASTER_FILTER = "PNG/JPG 图片 (*.png *.jpg *.jpeg)"
 
 class LayoutDialog(QDialog):
     references_changed = Signal()
+    project_shortcuts = ""
 
     def __init__(self, project: LayoutProject, settings: StudioSettings, parent=None):
         super().__init__(parent)
@@ -109,7 +110,7 @@ class LayoutDialog(QDialog):
         help_button = self._button("快捷键", self._show_shortcuts)
         help_button.setToolTip("查看画布和图层快捷键")
         page_bar.addWidget(help_button)
-        reference_actions = QHBoxLayout()
+        self.reference_actions = reference_actions = QHBoxLayout()
         reference_actions.addWidget(self.reference_button)
         reference_actions.addWidget(self.library_reference)
         reference_actions.addStretch(1)
@@ -178,6 +179,9 @@ class LayoutDialog(QDialog):
         canvas_bar.insertWidget(0, self._heading("画布"))
         center.addLayout(canvas_bar)
         center.addWidget(self.scroll, 1)
+        self.empty_panel = self._empty_canvas()
+        if self.empty_panel is not None:
+            center.addWidget(self.empty_panel, 1)
         self.canvas_hint = QLabel()
         self.canvas_hint.setObjectName("LayoutCaption")
         self.canvas_hint.setWordWrap(True)
@@ -413,9 +417,10 @@ class LayoutDialog(QDialog):
         search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
         search_shortcut.setContext(Qt.WindowShortcut)
         search_shortcut.activated.connect(self._focus_library_search)
-        save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
-        save_shortcut.setContext(Qt.WindowShortcut)
-        save_shortcut.activated.connect(self._save_now)
+        self.save_action = QAction("保存项目", self)
+        self.save_action.setShortcut(QKeySequence.Save)
+        self.save_action.triggered.connect(self._save_now)
+        self.addAction(self.save_action)
         self.undo.setToolTip("撤销当前页面的图层操作（画布或图层列表中按 Ctrl+Z）")
         self.redo.setToolTip("重做当前页面的图层操作（画布或图层列表中按 Ctrl+Y）")
 
@@ -480,6 +485,9 @@ class LayoutDialog(QDialog):
         label.setObjectName("LayoutHeading")
         return label
 
+    def _empty_canvas(self) -> QWidget | None:
+        return None
+
     def _sync_zoom(self, factor):
         with QSignalBlocker(self.zoom):
             self.zoom.setCurrentIndex(self.zoom.findData(factor))
@@ -494,7 +502,7 @@ class LayoutDialog(QDialog):
             self.scroll.set_canvas_zoom(options[0])
 
     def _show_shortcuts(self):
-        QMessageBox.information(self, "常用快捷键",
+        QMessageBox.information(self, "常用快捷键", self.project_shortcuts +
             "画布\n"
             "Ctrl + 滚轮　以鼠标为中心缩放\n"
             "Ctrl + + / −　放大 / 缩小\n"
@@ -566,7 +574,8 @@ class LayoutDialog(QDialog):
         self.arc_fields.commit_pending()
         self.chart_fields.commit_pending()
 
-    def flush(self, automatic: bool = False) -> bool:
+    def commit_edits(self, automatic: bool = False) -> bool:
+        """Finish field input and pause autosave before taking a project snapshot."""
         focus = QApplication.focusWidget()
         if focus is not None and focus is not self and not self.isAncestorOf(focus):
             focus = None
@@ -576,20 +585,25 @@ class LayoutDialog(QDialog):
             if self.retry.isHidden():
                 self.save_status.setText("正在编辑，完成输入后自动保存…")
             self.save_timer.start(1000)
-            return True
+            return False
         while focus is not None and focus is not self:
             if isinstance(focus, QAbstractSpinBox):
                 if automatic and focus.lineEdit().isModified():
                     if self.retry.isHidden():
                         self.save_status.setText("正在编辑，完成输入后自动保存…")
                     self.save_timer.start(1000)
-                    return True
+                    return False
                 focus.interpretText()
                 break
             focus = focus.parentWidget()
         self.save_timer.stop()
         self._finish_pending_fields()
         self.save_timer.stop()
+        return True
+
+    def flush(self, automatic: bool = False) -> bool:
+        if not self.commit_edits(automatic):
+            return True
         if not self.project.dirty and not self.project.pending_image_deletes:
             return True
         try:
@@ -829,6 +843,9 @@ class LayoutDialog(QDialog):
 
     def _refresh_reference(self) -> None:
         page = self.page
+        if self.empty_panel is not None:
+            self.scroll.setVisible(page is not None)
+            self.empty_panel.setVisible(page is None)
         self.reference_strip.setVisible(bool(page and page.reference))
         for widget in (self.rename, self.page_actions, self.reference_button, self.library_reference):
             widget.setEnabled(page is not None)
@@ -1232,6 +1249,8 @@ class LayoutDialog(QDialog):
             self._refresh_assets()
 
     def _fonts_changed(self):
+        if not self.project.file.is_file():
+            self._changed()
         self._remeasure_texts()
         self.canvas.update()
         self._refresh_inspector()

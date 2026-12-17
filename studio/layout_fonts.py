@@ -149,6 +149,17 @@ def _glyph_image(font, gid, color):
     return image
 
 
+def project_font_files(workspace: Path):
+    for current, dirs, _ in os.walk(workspace):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in {
+            "docs", "build", "dist", "third_party", "toolchain", "node_modules", "managed_components",
+        } and not d.startswith("build-")]
+        folder = Path(current)
+        if folder.name.lower() in ("font", "fonts"):
+            dirs.clear()
+            yield from sorted(folder.rglob("*.c"))
+
+
 class FontLibrary:
     def __init__(self, workspace: Path, lvgl: Path, default: str):
         self.workspace, self.lvgl, self.default = workspace, lvgl, default
@@ -156,7 +167,7 @@ class FontLibrary:
         self.refresh()
 
     @staticmethod
-    def _symbols(path):
+    def symbols(path):
         with path.open("rb") as stream:
             if not os.fstat(stream.fileno()).st_size:
                 return []
@@ -167,22 +178,14 @@ class FontLibrary:
     def refresh(self):
         self.project_files = {}
         self.project_conflicts = set()
-        for current, dirs, _ in os.walk(self.workspace):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in {
-                "docs", "build", "dist", "third_party", "toolchain", "node_modules", "managed_components",
-            } and not d.startswith("build-")]
-            folder = Path(current)
-            if folder.name.lower() not in ("font", "fonts"):
+        for path in project_font_files(self.workspace):
+            try:
+                for name in self.symbols(path):
+                    if name in self.project_files:
+                        self.project_conflicts.add(name)
+                    self.project_files[name] = path
+            except OSError:
                 continue
-            dirs.clear()
-            for path in sorted(folder.rglob("*.c")):
-                try:
-                    for name in self._symbols(path):
-                        if name in self.project_files:
-                            self.project_conflicts.add(name)
-                        self.project_files[name] = path
-                except OSError:
-                    continue
         self.refresh_imports()
 
     def refresh_imports(self):
@@ -193,7 +196,7 @@ class FontLibrary:
         _glyph_image.cache_clear()
         for path in sorted(self.directory.glob("*.c")):
             try:
-                names = self._symbols(path) or [path.stem]
+                names = self.symbols(path) or [path.stem]
             except OSError:
                 names = [path.stem]
             for name in names:
@@ -210,7 +213,7 @@ class FontLibrary:
         with tempfile.TemporaryDirectory(dir=self.directory) as temp:
             staged = Path(temp) / "font.c"
             shutil.copyfile(source, staged)
-            names = self._symbols(staged)
+            names = self.symbols(staged)
             if not names:
                 raise ValueError("未找到 LVGL 字体定义")
             for name in names:
@@ -224,7 +227,7 @@ class FontLibrary:
             try:
                 # Check on-disk imports again before publishing the complete file.
                 for path in self.directory.glob("*.c"):
-                    conflicts = set(names).intersection(self._symbols(path))
+                    conflicts = set(names).intersection(self.symbols(path))
                     if conflicts:
                         raise ValueError("已导入同名字体：" + "、".join(sorted(conflicts)))
                 conflicts = self.project_files.keys() & set(names)
