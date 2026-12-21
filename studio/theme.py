@@ -72,6 +72,15 @@ QToolButton, QPushButton[quiet="true"] {{
     border-color: transparent;
     color: {SECONDARY};
 }}
+QToolButton#LayoutTool {{
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 5px;
+    color: {SECONDARY};
+}}
+QToolButton#LayoutTool:hover {{ background: #edf5f2; border-color: #c8dcd5; }}
+QToolButton#LayoutTool:checked {{ background: {SELECTED}; color: {ACCENT}; border-color: #99c9b9; }}
+QToolButton#LayoutTool:disabled {{ color: #879591; }}
 QPushButton:hover, QToolButton:hover {{
     background: #e8f2ee;
     border-color: #91b5aa;

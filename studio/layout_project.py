@@ -6,11 +6,12 @@ import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
+from math import ceil, floor
 from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QIODevice, QLockFile, QRectF, QSaveFile
+from PySide6.QtCore import QIODevice, QLockFile, QRect, QRectF, QSaveFile
 from PySide6.QtGui import QImage, QTransform
 
 from .layout_arc import ArcStyle, arc_code
@@ -120,6 +121,14 @@ class Page:
     def siblings(self, parent: str) -> list[int]:
         return [i for i, layer in enumerate(self.layers) if layer.parent == parent]
 
+    def image_at(self, asset: Asset, x: int, y: int) -> Layer:
+        """Use the pointer to pick the parent, before any snap adjustment."""
+        parent = next((layer for layer in reversed(self.layers)
+                       if layer.kind == "container" and layer.visible and layer.opacity
+                       and layer.x <= x < layer.x + layer.width and layer.y <= y < layer.y + layer.height), None)
+        return Layer(asset, x - parent.x if parent else x, y - parent.y if parent else y,
+                     align="CENTER", parent=parent.key if parent else "")
+
     def draw_order(self) -> list[int]:
         order = []
         for index in self.siblings(""):
@@ -163,10 +172,21 @@ def image_geometry(layer: Layer, width: int, height: int, *, sampling=False) -> 
     return rect, rotation
 
 
+def pixel_bounds(rect: QRectF, rotation: QTransform) -> QRect:
+    """Enclose the rotated box without spurious pixels at integral edges."""
+    if rotation.isIdentity():
+        return rect.toAlignedRect()
+    bounds = rotation.mapRect(rect)
+    # Rotating about a translated pivot can turn e.g. 108 into 107.99999999999999.
+    # Discard only that round-off, otherwise a 1 px move may also resize the box.
+    epsilon = 1e-8
+    left, top = floor(bounds.left() + epsilon), floor(bounds.top() + epsilon)
+    right, bottom = ceil(bounds.right() - epsilon), ceil(bounds.bottom() - epsilon)
+    return QRect(left, top, right - left, bottom - top)
+
+
 def drawn_bounds(layer: Layer, width: int, height: int) -> tuple[int, int, int, int]:
-    rect, rotation = image_geometry(layer, width, height)
-    bounds = rotation.mapRect(rect).toAlignedRect()
-    return bounds.x(), bounds.y(), bounds.width(), bounds.height()
+    return pixel_bounds(*image_geometry(layer, width, height)).getRect()
 
 
 def positioning_code(page: Page, layer: Layer, width: int, height: int, obj: str = "img") -> str:
@@ -525,17 +545,8 @@ class LayoutProject:
             image = read_raster(source)
         directory = self.directory / ("references" if target_size else "images")
         directory.mkdir(parents=True, exist_ok=True)
-        if target_size and image.size != target_size:
-            width, height = image.size
-            target_width, target_height = target_size
-            if width * target_height >= height * target_width:
-                scaled_size = (target_width, max(1, round(height * target_width / width)))
-            else:
-                scaled_size = (max(1, round(width * target_height / height)), target_height)
-            scaled = image.resize(scaled_size, getattr(Image, "Resampling", Image).LANCZOS)
-            image = Image.new("RGBA", target_size, (0, 0, 0, 0))
-            image.paste(scaled, ((target_width - scaled_size[0]) // 2,
-                                 (target_height - scaled_size[1]) // 2))
+        if target_size:
+            image = fit_reference(image, target_size)
         # Keep the original filename for the library, while allowing duplicates.
         destination = directory / uuid4().hex / source.with_suffix(".png").name
         destination.parent.mkdir()
@@ -550,6 +561,46 @@ class LayoutProject:
         except (OSError, ValueError):
             return QImage()
         return image if (image.width(), image.height()) == (page.width, page.height) else QImage()
+
+
+def reference_trim(image: Image.Image, target_size: tuple[int, int]):
+    """Detect the extra edge pixel from exporting a circle on fractional bounds."""
+    w, h = image.size
+    tw, th = target_size
+    if (tw != th or tw < 32 or (w, h) == target_size or w - tw not in (0, 1)
+            or h - th not in (0, 1) or "A" not in image.getbands()):
+        return None
+    a = image.getchannel("A")
+    if a.getpixel((w // 2, h // 2)) < 245 or any(
+            a.getpixel((x, y)) for x in (0, w - 1) for y in (0, h - 1)):
+        return None
+    # A circular mask reaches every side near its midpoint. Avoid clipping
+    # arbitrary rounded rectangles or inset artwork with transparent margins.
+    sides = [sum(a.crop(box).tobytes()) for box in
+             ((0, 0, 1, h), (w - 1, 0, w, h), (0, 0, w, 1), (0, h - 1, w, h))]
+    if max(sides) > tw * 255 // 3 or not max(sides[:2]) or not max(sides[2:]):
+        return None
+    x = int(w > tw and sides[0] < sides[1])
+    y = int(h > th and sides[2] < sides[3])
+    return x, y, x + tw, y + th
+
+
+def fit_reference(image: Image.Image, target_size: tuple[int, int]) -> Image.Image:
+    if image.size == target_size:
+        return image
+    trim = reference_trim(image, target_size)
+    if trim:
+        return image.crop(trim)
+    width, height = image.size
+    tw, th = target_size
+    if width * th >= height * tw:
+        size = (tw, max(1, round(height * tw / width)))
+    else:
+        size = (max(1, round(width * th / height)), th)
+    scaled = image.resize(size, getattr(Image, "Resampling", Image).LANCZOS)
+    result = Image.new("RGBA", target_size, (0, 0, 0, 0))
+    result.paste(scaled, ((tw - size[0]) // 2, (th - size[1]) // 2))
+    return result
 
 
 def read_raster(path: Path) -> Image.Image:

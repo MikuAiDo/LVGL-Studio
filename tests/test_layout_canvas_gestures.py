@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QUrl, Qt
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QUrl, Qt
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -84,7 +84,7 @@ class CanvasGestureTests(unittest.TestCase):
         self.dialog.assets.files_dropped.connect(library_received.append)
         origin, scale = self.canvas._transform()
         pos = origin + QPointF(20.5, 30.5) * scale
-        enter = QDragEnterEvent(pos.toPoint(), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        enter = QDragEnterEvent(pos, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
         QApplication.sendEvent(self.canvas, enter)
         self.assertTrue(enter.isAccepted())
         drop = QDropEvent(pos, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
@@ -100,7 +100,7 @@ class CanvasGestureTests(unittest.TestCase):
         assets = self.dialog.assets
         assets.setAcceptDrops(True)
         assets.viewport().setAcceptDrops(True)
-        enter = QDragEnterEvent(QPoint(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        enter = QDragEnterEvent(QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
         QApplication.sendEvent(assets.viewport(), enter)
         self.assertTrue(enter.isAccepted())
         drop = QDropEvent(QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)

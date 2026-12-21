@@ -64,6 +64,11 @@ The sample UI uses LVGL's built-in Montserrat fonts, distributed as part of
 LVGL. Studio does not bundle proprietary fonts. If you copy fonts generated for
 your device into `user_app/`, make sure their license allows redistribution.
 
+## Image processing
+
+[Pillow](https://python-pillow.org/) reads images and adapts design references.
+It is installed via requirements.txt and included in the Windows portable build.
+
 ## Sample code
 
 The Studio host, C preview engine, sample UI, scripts, and documentation in this

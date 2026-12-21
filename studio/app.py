@@ -7,14 +7,16 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QSettings, QSignalBlocker, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QLineEdit,
-    QLabel, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QInputDialog, QLabel, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .icons import app_icon
+from .design_pack import create_design_project, scan_design_pack
+from .design_dialog import DesignDialog
 from .layout_dialog import LayoutDialog
 from .layout_project import LayoutProject, Page
 from .project_copy import MissingResourcesError, copy_layout_project, create_layout_project
@@ -36,14 +38,17 @@ def busy_cursor():
 class LayoutWindow(LayoutDialog):
     workspace_requested = Signal(str, bool)
     project_requested = Signal(bool)
+    design_requested = Signal()
     project_shortcuts = ("项目\nCtrl + N　新建项目　　Ctrl + O　打开项目\n"
-                         "Ctrl + Shift + S　项目另存为\n\n")
+                         "Ctrl + Shift + S　项目另存为　　Ctrl + Shift + N　从切片新建\n")
 
     def __init__(self, project: LayoutProject):
         super().__init__(project, load_settings(project.workspace))
         self.setWindowFlags(Qt.Window)
         self.setWindowTitle(f"{project.workspace.name} · 布局对齐 · LVGL Studio")
-        self.pages.setMinimumContentsLength(10)
+        self.pages.setMinimumContentsLength(6)
+        self.pages.setMaximumWidth(178)
+        self.page_bar.setStretch(self.page_bar.indexOf(self.pages), 1)
         self.project_button = QPushButton("项目")
         self.project_button.setAutoDefault(False)
         self.project_button.setProperty("primary", True)
@@ -56,6 +61,7 @@ class LayoutWindow(LayoutDialog):
         self.page_bar.insertWidget(1, save)
         self.page_bar.insertSpacing(2, 8)
         self._project_action("新建项目…", "Ctrl+N", lambda: self.project_requested.emit(False))
+        self._project_action("从切片文件夹新建…", "Ctrl+Shift+N", lambda: self.design_requested.emit())
         self._project_action("打开项目…", "Ctrl+O", self._browse)
         self.recent_menu = self.project_menu.addMenu("最近项目")
         self.recent_menu.setToolTipsVisible(True)
@@ -100,6 +106,7 @@ class LayoutWindow(LayoutDialog):
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
         for label, callback in (("新建项目…", lambda: self.project_requested.emit(False)),
+                                ("从切片文件夹新建…", lambda: self.design_requested.emit()),
                                 ("打开项目…", self._browse), ("在当前项目新建页面", self._new_page)):
             button = self._button(label, callback)
             button.setFixedWidth(174)
@@ -191,8 +198,18 @@ class ProjectSession:
             raise ValueError(project.load_error)
         old = self.window
         window = LayoutWindow(project)
+        if self.preferences is not None:
+            window.snap_menu.use_preferences(self.preferences)
+            for tool, key, attr in ((window.snap, "layout/snap", "snap_enabled"),
+                                    (window.guides, "layout/guides", "show_guides")):
+                checked = self.preferences.value(key, tool.isChecked(), type=bool)
+                with QSignalBlocker(tool):
+                    tool.setChecked(checked)
+                setattr(window.canvas, attr, checked)
+                tool.toggled.connect(lambda value, name=key: self.preferences.setValue(name, value))
         window.workspace_requested.connect(self.open_workspace)
         window.project_requested.connect(self.request_project)
+        window.design_requested.connect(self.request_design)
         if old:
             window.setGeometry(old.normalGeometry() if old.isMaximized() else old.geometry())
             if duplicate:
@@ -251,6 +268,46 @@ class ProjectSession:
         except (OSError, ValueError, TypeError, RuntimeError, OverflowError) as exc:
             QMessageBox.warning(self.window, "无法打开项目", str(exc))
             return False
+
+    def request_design(self) -> bool:
+        old = self.window
+        folder = QFileDialog.getExistingDirectory(
+            old, "选择含「底片」和「切片」的产品目录或其上级目录", str(old.project.workspace.parent))
+        if not folder:
+            return False
+        dialog = None
+        try:
+            root = Path(folder)
+            if not (root / "底片").is_dir() and not (root.parent / "底片").is_dir():
+                products = sorted(p.name for p in root.iterdir() if (p / "底片").is_dir())
+                if len(products) > 1:
+                    product, ok = QInputDialog.getItem(old, "选择产品", "每个产品使用独立的项目和素材库",
+                                                       products, 0, False)
+                    if not ok:
+                        return False
+                    root /= product
+                elif products:
+                    root /= products[0]
+            with busy_cursor():
+                pack = scan_design_pack(root)
+            if not pack.references:
+                details = "\n".join(pack.errors[:6])
+                raise ValueError(f"「底片」中没有可读取的 PNG 或 JPG 文件。\n{details}")
+            dialog = DesignDialog(pack, old.project.workspace, old)
+            if dialog.exec() != QDialog.Accepted or not old._save_before_open():
+                return False
+            with busy_cursor():
+                project = create_design_project(pack, dialog.destination, dialog.first_page(),
+                                                references=dialog.references)
+                self._activate(project)
+            self.window._notify(f"已创建 {len(project.pages)} 个页面，导入 {len(project.assets)} 张切片")
+            return True
+        except (OSError, ValueError, TypeError, RuntimeError, OverflowError) as exc:
+            QMessageBox.warning(old, "无法从切片新建项目", str(exc))
+            return False
+        finally:
+            if dialog is not None:
+                dialog.deleteLater()
 
     def request_project(self, save_as: bool) -> bool:
         old = self.window

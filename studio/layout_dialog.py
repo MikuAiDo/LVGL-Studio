@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from PIL import Image
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -18,10 +18,14 @@ from PySide6.QtWidgets import (
 )
 
 from .layout_assets import scan_c_images
+from .layout_arrange import arrange_positions, can_group
+from .layout_match import match_reference
+from .page_gallery import PageGallery
+from .layout_tools import AlignmentBar, ReferenceLabel, SnapMenu, asset_icon, tool_button
 from .layout_canvas import ASSET_ROLE, ZOOM_LEVELS, AssetList, CanvasScrollArea, LayoutCanvas
 from .layout_project import (
     ALIGNMENTS, POSITION_LIMIT, ROTATION_LIMIT, SCALE_LIMIT, Asset, Layer, LayoutProject, Page,
-    alignment_offset, drawn_bounds, layers_without_assets, widget_code, read_raster,
+    alignment_offset, drawn_bounds, layers_without_assets, widget_code, read_raster, reference_trim,
 )
 from .layout_widget_dialog import ContainerDialog, TextInspector
 from .layout_arc_inspector import ArcInspector
@@ -86,12 +90,15 @@ class LayoutDialog(QDialog):
         self.opacity.setAccessibleName("底片透明度")
         self.opacity.valueChanged.connect(self._reference_options)
         self.opacity_label = QLabel()
-        self.reference_label = QLabel()
+        self.reference_label = ReferenceLabel()
         self.reference_label.setObjectName("LayoutCaption")
         self.opacity_title = QLabel("不透明度")
 
         self.page_bar = page_bar = QHBoxLayout()
-        for widget in (QLabel("页面"), self.pages, self._button("新建页面…", self._new_page), self.rename):
+        self.gallery = self._button("页面总览", self._show_gallery)
+        self.gallery.setToolTip("按底片缩略图、页名或原文件名找页面（Ctrl+P）")
+        QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(self.gallery.click)
+        for widget in (self.gallery, self.pages, self._button("新建页面…", self._new_page), self.rename):
             page_bar.addWidget(widget)
         self.page_actions = QToolButton()
         self.page_actions.setText("页面操作")
@@ -124,16 +131,38 @@ class LayoutDialog(QDialog):
 
         self.canvas = LayoutCanvas()
         self.canvas.selected.connect(self._canvas_select)
+        self.canvas.toggle_selected.connect(self._toggle_layer_selection)
         self.canvas.moved.connect(self._canvas_move)
+        self._drag_snapshot = None
         self.move_fields_timer = QTimer(self)
         self.move_fields_timer.setSingleShot(True)
         self.move_fields_timer.setInterval(32)
         self.move_fields_timer.timeout.connect(self._sync_move_fields)
-        self.canvas.drag_finished.connect(self._sync_move_fields)
+        self.canvas.drag_finished.connect(self._finish_canvas_move)
+        self.canvas.anchor_clicked.connect(self._toggle_anchor)
         self.canvas.pivot_moved.connect(self._apply_pivot)
-        self.canvas.move_started.connect(self._remember_layers)
-        self.canvas.asset_dropped.connect(self._add_layer)
+        self.canvas.move_started.connect(self._begin_canvas_move)
+        self.canvas.asset_dropped.connect(self._append_layer)
         self.canvas.files_dropped.connect(self._drop_image_files)
+        self.snap = tool_button("snap", "吸附", "开关吸附（S） · 右侧箭头设置参照、间距和吸附距离\nShift 沿单轴移动，Alt 暂停吸附并可从选中图层的透明处拖动", toggle=True)
+        self.snap.setChecked(self.canvas.snap_enabled)
+        self.snap.toggled.connect(self._snap_toggled)
+        self.snap_menu = SnapMenu(self.snap)
+        self.snap_menu.changed.connect(self._snap_options_changed)
+        self.guides = tool_button("guides", "辅助线", "画布中心线，4× 及以上显示像素网格（G）", toggle=True)
+        self.guides.toggled.connect(self._guides_toggled)
+        self.measure = tool_button("measure", "测距", "拖动测量两点之间的距离和坐标差（M）", toggle=True)
+        self.color_pick = tool_button("color", "取色", "在底片原图上取色（I）\n点击复制 RGB，Shift 点击复制 #RRGGBB", toggle=True)
+        self.measure.clicked.connect(lambda on: self._probe_mode("measure" if on else ""))
+        self.color_pick.clicked.connect(lambda on: self._probe_mode("color" if on else ""))
+        self.canvas.probe.mode_changed.connect(self._probe_changed)
+        self.canvas.probe.feedback.connect(self._notify)
+        self.match = tool_button("match", "贴合底片", "先将图片拖到目标附近，再点击寻找匹配位置（A）\n在横纵各 ±24 px 的范围内查找，保留缩放和旋转")
+        self.match.clicked.connect(self._match_reference)
+        self.assist_tools = (self.snap, self.guides, self.measure, self.color_pick, self.match)
+        reference_actions.insertSpacing(2, 8)
+        for pos, button in enumerate(self.assist_tools, 3):
+            reference_actions.insertWidget(pos, button)
         self.peek = QPushButton("按住看原图")
         self.peek.setAutoDefault(False)
         self.peek.setFocusPolicy(Qt.NoFocus)
@@ -141,8 +170,25 @@ class LayoutDialog(QDialog):
         self.peek.pressed.connect(lambda: self.canvas.set_peek(True))
         self.peek.released.connect(lambda: self.canvas.set_peek(False))
         reference_bar.addWidget(self.peek)
+        self.clean_view = QPushButton("按住看布局")
+        self.clean_view.setAutoDefault(False)
+        self.clean_view.setFocusPolicy(Qt.NoFocus)
+        self.clean_view.setToolTip("临时隐藏底片、辅助线、选框和占位提示（按住 P）")
+        self.clean_view.pressed.connect(lambda: self.canvas.set_clean_preview(True))
+        self.clean_view.released.connect(lambda: self.canvas.set_clean_preview(False))
+        reference_bar.addWidget(self.clean_view)
+        self.difference_view = QPushButton("按住看差异")
+        self.difference_view.setAutoDefault(False)
+        self.difference_view.setFocusPolicy(Qt.NoFocus)
+        self.difference_view.setToolTip("按住 D 逐像素比较布局和底片。相同处为黑色，方向键微调所选图层。")
+        self.difference_view.pressed.connect(lambda: self.canvas.set_difference(True))
+        self.difference_view.released.connect(lambda: self.canvas.set_difference(False))
+        self.canvas.difference_changed.connect(self._update_canvas_hint)
+        reference_bar.addWidget(self.difference_view)
         reference_bar.addWidget(self.remove_reference)
         self.cursor = QLabel()
+        self.cursor.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.cursor.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.canvas.cursor_changed.connect(self.cursor.setText)
         self.scroll = CanvasScrollArea(self.canvas)
         self.zoom = QComboBox()
@@ -160,8 +206,7 @@ class LayoutDialog(QDialog):
         canvas_bar = QHBoxLayout()
         canvas_bar.setSpacing(4)
         canvas_bar.addWidget(self.size_label)
-        canvas_bar.addStretch(1)
-        canvas_bar.addWidget(self.cursor)
+        canvas_bar.addWidget(self.cursor, 1)
         zoom_out = self._button("−", lambda: self._step_zoom(-1))
         zoom_out.setToolTip("缩小画布（Ctrl+-）")
         zoom_in = self._button("+", lambda: self._step_zoom(1))
@@ -185,9 +230,13 @@ class LayoutDialog(QDialog):
         self.canvas_hint = QLabel()
         self.canvas_hint.setObjectName("LayoutCaption")
         self.canvas_hint.setWordWrap(True)
+        self.canvas_hint.setFixedHeight(self.canvas_hint.fontMetrics().lineSpacing() * 2 + 4)
+        self.canvas.drag_info.connect(self.canvas_hint.setText)
         center.addWidget(self.canvas_hint)
 
         self.assets = AssetList()
+        self.assets.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.assets.setTextElideMode(Qt.ElideMiddle)
         self.assets.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.assets.setIconSize(QSize(28, 28))
         self.assets.setDragEnabled(True)
@@ -267,7 +316,9 @@ class LayoutDialog(QDialog):
         library.addWidget(self._button("＋折线图", lambda: self._new_widget("chart")))
 
         self.layers = QListWidget()
-        self.layers.currentRowChanged.connect(self._select_layer)
+        self.layers.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.layers.setToolTip("Ctrl 点击多选，Shift 点击连续选择。同级图层可一起移动、对齐和等距排列。")
+        self.layers.itemSelectionChanged.connect(self._select_layer)
         self.layers.itemChanged.connect(self._layer_visibility)
         self.layers.itemDoubleClicked.connect(lambda *_: self._edit_widget())
         self.layers.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -299,7 +350,7 @@ class LayoutDialog(QDialog):
         self.original = QLabel()
         self.bounds = QLabel()
         self.bounds.setWordWrap(True)
-        self.offset = QLabel()
+        self.offset_x, self.offset_y = self._spin(-POSITION_LIMIT, POSITION_LIMIT), self._spin(-POSITION_LIMIT, POSITION_LIMIT)
         self.relink = self._button("重新关联到素材库选中项", self._relink)
         self.copy_coords = self._button("复制坐标", self._copy_coordinates)
         self.copy_coords.setToolTip("复制选中图层的坐标（Ctrl+C）")
@@ -324,6 +375,17 @@ class LayoutDialog(QDialog):
             coordinates.addWidget(QLabel(axis))
             coordinates.addWidget(field, 1)
         inspector.addRow("局部 X / Y", coordinates)
+        self.align.setToolTip("更改 LVGL 定位基准时保持当前位置。如要移动控件，请使用上方对齐按钮。")
+        inspector.addRow("定位基准", self.align)
+        offsets = QHBoxLayout()
+        for axis, field in (("X", self.offset_x), ("Y", self.offset_y)):
+            field.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            field.setAccessibleName(f"LVGL 对齐偏移 {axis}")
+            field.setToolTip("输入 lv_obj_align 的偏移量，按原始宽高计算，和复制出的代码一致")
+            offsets.addWidget(QLabel(axis))
+            offsets.addWidget(field, 1)
+            field.valueChanged.connect(self._edit_offset)
+        inspector.addRow("对齐偏移", offsets)
         inspector.addRow("缩放（256 = 1x）", self.scale)
         inspector.addRow("不透明度", self.layer_opacity)
         self.angle_row = QHBoxLayout()
@@ -366,13 +428,52 @@ class LayoutDialog(QDialog):
         self.chart_fields.edited.connect(self._edit_chart_property)
         self._arc_slider_recorded = False
         self.arc_fields.slider.sliderReleased.connect(self._end_arc_slide)
-        inspector.addRow("定位基准", self.align)
-        inspector.addRow("对齐偏移", self.offset)
         inspector.addRow("原始宽高", self.original)
         inspector.addRow("画布外框", self.bounds)
         panel = QVBoxLayout()
         panel.addLayout(layer_buttons)
         panel.addWidget(self.layers, 1)
+        self.target_bar = QWidget()
+        target_row = QHBoxLayout(self.target_bar)
+        target_row.setContentsMargins(0, 0, 0, 0)
+        target_row.addWidget(QLabel("对齐参照"))
+        self.align_target = QComboBox()
+        self.align_target.setAccessibleName("对齐参照")
+        self.align_target.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.align_target.setMinimumContentsLength(8)
+        self.align_target.setToolTip("选择固定的图层，或将整个选区一起对齐到画布或所属 page。")
+        self.align_target.currentIndexChanged.connect(self._target_changed)
+        self._target_selection = None
+        target_row.addWidget(self.align_target, 1)
+        panel.addWidget(self.target_bar)
+        self.alignment_bar = AlignmentBar()
+        self.alignment_bar.label.clicked.connect(self.snap_menu.flags["visible"].trigger)
+        self.alignment_bar.requested.connect(self._arrange)
+        panel.addWidget(self.alignment_bar)
+        self.line_bar = QWidget()
+        line = QHBoxLayout(self.line_bar)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.addWidget(QLabel("间距"))
+        self.line_gap = self._spin(0, 4096)
+        self.line_gap.setValue(8)
+        self.line_gap.setSuffix(" px")
+        self.line_gap.setAccessibleName("固定间距")
+        line.addWidget(self.line_gap, 1)
+        self.line_row = self._button("排成一行", lambda: self._arrange("row"))
+        self.line_column = self._button("排成一列", lambda: self._arrange("column"))
+        for button in (self.line_row, self.line_column):
+            button.setToolTip("按当前位置排序，中心对齐并留出指定间距。选了参考图层时保持该图层不动。")
+            line.addWidget(button)
+        panel.addWidget(self.line_bar)
+        self.spacing_bar = QWidget()
+        spacing = QHBoxLayout(self.spacing_bar)
+        spacing.setContentsMargins(0, 0, 0, 0)
+        self.space_x = self._button("水平等间距", lambda: self._arrange("space_x"))
+        self.space_y = self._button("垂直等间距", lambda: self._arrange("space_y"))
+        for button in (self.space_x, self.space_y):
+            button.setToolTip("选中至少三个同级图层，保持两端不动，均分外框之间的空隙。")
+            spacing.addWidget(button)
+        panel.addWidget(self.spacing_bar)
         self.layer_empty = QLabel("选中画布或图层中的控件，即可查看和编辑属性。")
         self.layer_empty.setObjectName("LayoutCaption")
         self.layer_empty.setWordWrap(True)
@@ -398,6 +499,11 @@ class LayoutDialog(QDialog):
         self.copy_bar.setLayout(copy_buttons)
         panel.addWidget(self.copy_bar)
         for widget in (self.canvas, self.layers):
+            for key, tool in zip(("S", "G", "M", "I", "A"), self.assist_tools):
+                shortcut = QShortcut(QKeySequence(key), widget)
+                shortcut.setContext(Qt.WidgetShortcut)
+                shortcut.setAutoRepeat(False)
+                shortcut.activated.connect(tool.click)
             for key, button in (("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo),
                                 ("Ctrl+Shift+Z", self.redo), ("Delete", self.remove),
                                 ("Ctrl+D", self.duplicate), ("Ctrl+C", self.copy_coords),
@@ -463,7 +569,6 @@ class LayoutDialog(QDialog):
         tools_layout.setSpacing(4)
         tools_layout.addLayout(page_bar)
         tools_layout.addLayout(reference_actions)
-        self.reference_label.setWordWrap(True)
         tools_layout.addWidget(self.reference_strip)
         outer.addWidget(tools_panel)
         outer.addWidget(split, 1)
@@ -501,15 +606,128 @@ class LayoutDialog(QDialog):
         if options:
             self.scroll.set_canvas_zoom(options[0])
 
+    def _snap_toggled(self, on):
+        self.canvas.snap_enabled = on
+        self.canvas.setFocus()
+        self._notify("拖动时自动吸附，按住 Alt 暂停" if on else "已关闭拖动吸附")
+
+    def _snap_options_changed(self, options):
+        self.canvas.snap_options = options
+        self._refresh_tools()
+        self.canvas.update()
+
+    def _guides_toggled(self, on):
+        self.canvas.show_guides = on
+        self.canvas.update()
+        self.canvas.setFocus()
+        if on:
+            self._notify("已显示中心线，放大到 4× 可查看像素网格")
+
+    def _probe_mode(self, mode):
+        if self.canvas.editing_pivot:
+            self.pick_pivot.setChecked(False)
+        self.canvas.probe.set_mode(mode)
+        self._probe_changed(self.canvas.probe.mode)
+
+    def _probe_changed(self, mode):
+        with QSignalBlocker(self.measure), QSignalBlocker(self.color_pick):
+            self.measure.setChecked(mode == "measure")
+            self.color_pick.setChecked(mode == "color")
+        self._update_canvas_hint()
+
+    def _update_canvas_hint(self):
+        if self.canvas.probe.mode == "measure":
+            text = "拖动测距，方向键微调终点。Ctrl+C 复制，Esc 退出。"
+        elif self.canvas.probe.mode == "color":
+            text = "点击复制 RGB，Shift 点击复制 #RRGGBB。Esc 退出。"
+        elif self.canvas.difference:
+            text = "相同像素为黑色，亮边表示差异。方向键微调已选图层。"
+        elif self.canvas.editing_pivot:
+            text = "按原图尺寸显示。点击或拖动十字设置支点，再点「完成选点」。"
+        elif not self.page:
+            text = ""
+        elif not self.page.layers:
+            text = "拖入图片，或双击素材放到画布中心。"
+        elif self.canvas.page is self.page and len(self.canvas.selection) > 1:
+            text = ("整体拖动 · 单击已选图层固定或取消对齐参照\nCtrl 点击增减选择 · Esc 清空选择"
+                    if can_group(self.page, self.canvas.selection) else "分属不同父级，Ctrl 点击增减选择。")
+        elif self.canvas.selection:
+            text = "Shift 锁定方向 · Alt 暂停吸附 · 方向键微调 1 px"
+        else:
+            text = "点击选中，Ctrl 点击多选。Ctrl + 滚轮缩放，中键平移。"
+        self.canvas_hint.setText(text)
+
+    def _match_reference(self):
+        self.canvas.setFocus()
+        self.canvas.probe.set_mode("")
+        self._finish_pending_fields()
+        index = self._index()
+        if index < 0 or self.canvas.editing_pivot:
+            return
+        layer = self.page.layers[index]
+        try:
+            x, y = match_reference(self.page, index, self.images, self.reference)
+        except ValueError as exc:
+            self._notify(str(exc))
+            return
+        dx, dy = x - layer.x, y - layer.y
+        if self._apply_positions({index: (x, y)}):
+            self._notify(f"已贴合底片   ΔX {dx:+d}   ΔY {dy:+d}   ·   Ctrl+Z 撤销")
+        else:
+            self._notify("当前图片已与底片对齐")
+
+    def _apply_positions(self, positions):
+        if not any((self.page.layers[i].x, self.page.layers[i].y) != pos
+                   for i, pos in positions.items()):
+            return False
+        self._remember_layers()
+        for i, (x, y) in positions.items():
+            layer = self.page.layers[i]
+            layer.x, layer.y = x, y
+        self.canvas.update()
+        self._sync_move_fields()
+        self._changed()
+        return True
+
+    def _arrange(self, command):
+        self.canvas.setFocus()
+        self.canvas.probe.set_mode("")
+        self._finish_pending_fields()
+        indices = self._selection()
+        if not indices or self.canvas.editing_pivot:
+            return
+        try:
+            positions = arrange_positions(self.page, indices, self.images, command,
+                                          target=self.align_target.currentData() if len(indices) > 1 else "selection",
+                                          visible=self.canvas.snap_options.visible,
+                                          gap=self.line_gap.value())
+        except ValueError as exc:
+            self._notify(str(exc))
+            return
+        if self._apply_positions(positions):
+            if command in ("row", "column"):
+                self._notify(f"已按 {self.line_gap.value()} px 间距排列 · Ctrl+Z 撤销")
+            else:
+                self._notify("已等间距排列" if command.startswith("space_") else "已对齐 · Ctrl+Z 撤销")
+        else:
+            self._notify("已在目标位置")
+
     def _show_shortcuts(self):
         QMessageBox.information(self, "常用快捷键", self.project_shortcuts +
+            "Ctrl + P　页面总览\n\n"
             "画布\n"
             "Ctrl + 滚轮　以鼠标为中心缩放\n"
             "Ctrl + + / −　放大 / 缩小\n"
             "Ctrl + 0　原始大小　　Shift + 1　适应窗口\n"
             "鼠标中键拖动　平移画布\n"
-            "空格　按住查看底片\n\n"
+            "按住空格　查看底片　　按住 P　只看布局　　按住 D　看差异\n"
+            "S　吸附开关　　G　中心线和像素网格\n"
+            "Shift 拖动　沿单轴　　Alt 拖动　暂停吸附，可拖选中层的透明处\n"
+            "A　图片贴合底片　　M　测距　　I　底片取色\n"
+            "Esc　退出工具、取消拖动或清除选择\n\n"
             "图层\n"
+            "Ctrl 点击　多选图层　　Shift 点击图层列表　连续选择\n"
+              "多选后单击画布中的已选图层　固定或取消对齐参照\n"
             "方向键　移动 1 px　　Shift + 方向键　移动 10 px\n"
             "Ctrl + D　创建副本　　Delete　移除图层\n"
             "Ctrl + [ / ]　调整图层顺序\n"
@@ -576,6 +794,11 @@ class LayoutDialog(QDialog):
 
     def commit_edits(self, automatic: bool = False) -> bool:
         """Finish field input and pause autosave before taking a project snapshot."""
+        if self.canvas.dragging:
+            if automatic:
+                self.save_timer.start()
+                return False
+            self.canvas._end_drag()
         focus = QApplication.focusWidget()
         if focus is not None and focus is not self and not self.isAncestorOf(focus):
             focus = None
@@ -631,6 +854,7 @@ class LayoutDialog(QDialog):
             super().reject()
 
     def _refresh_pages(self, page_id: str) -> None:
+        self.gallery.setEnabled(bool(self.project.pages))
         with QSignalBlocker(self.pages):
             self.pages.clear()
             for page in self.project.pages:
@@ -638,6 +862,16 @@ class LayoutDialog(QDialog):
             index = self.pages.findData(page_id)
             self.pages.setCurrentIndex(index if index >= 0 else 0)
         self._select_page()
+
+    def _show_gallery(self):
+        self._finish_pending_fields()
+        dialog = PageGallery(self.project, self)
+        if dialog.exec() == QDialog.Accepted:
+            index = self.pages.findData(dialog.page_id)
+            if index >= 0:
+                self.pages.setCurrentIndex(index)
+                self.canvas.setFocus()
+        dialog.deleteLater()
 
     def _select_page(self, *_args) -> None:
         self._finish_pending_fields()
@@ -826,7 +1060,8 @@ class LayoutDialog(QDialog):
             return
         self._set_reference(reference)
         if (width, height) != (page.width, page.height):
-            self._notify(f"底片 {width}×{height} 已等比居中适配 {page.width}×{page.height}")
+            method = "已裁去圆屏多余边缘，保留原像素" if reference_trim(raster, (page.width, page.height)) else "已等比居中适配"
+            self._notify(f"底片 {width}×{height} {method} · {page.width}×{page.height}")
 
     def _remove_reference(self) -> None:
         if self.page and self.page.reference and QMessageBox.question(
@@ -843,6 +1078,11 @@ class LayoutDialog(QDialog):
 
     def _refresh_reference(self) -> None:
         page = self.page
+        self.canvas.probe.set_mode("")
+        self.snap.setEnabled(page is not None)
+        self.guides.setEnabled(page is not None)
+        self.measure.setEnabled(page is not None)
+        self.color_pick.setEnabled(not self.reference.isNull())
         if self.empty_panel is not None:
             self.scroll.setVisible(page is not None)
             self.empty_panel.setVisible(page is None)
@@ -850,11 +1090,11 @@ class LayoutDialog(QDialog):
         for widget in (self.rename, self.page_actions, self.reference_button, self.library_reference):
             widget.setEnabled(page is not None)
         for widget in (self.reference_visible, self.reference_on_top, self.opacity_title,
-                       self.opacity, self.opacity_label, self.peek):
+                       self.opacity, self.opacity_label, self.peek, self.difference_view):
             widget.setVisible(not self.reference.isNull())
             widget.setEnabled(not self.reference.isNull())
         self.size_label.setText(f"{page.width} × {page.height}" if page else "")
-        self.reference_label.setText("")
+        self.reference_label.show_name("")
         self.opacity_label.setText("")
         if page:
             with (QSignalBlocker(self.reference_visible), QSignalBlocker(self.reference_on_top),
@@ -864,10 +1104,10 @@ class LayoutDialog(QDialog):
                 self.opacity.setValue(page.opacity)
             self.opacity_label.setText(f"{page.opacity}%")
             if page.reference:
-                missing = "（文件缺失或尺寸已变化）" if self.reference.isNull() else ""
-                self.reference_label.setText(f"底片 · {page.reference.name}{missing}")
+                state = "底片缺失或尺寸已变化" if self.reference.isNull() else "底片"
+                self.reference_label.show_name(f"{state} · {page.reference.name}")
             else:
-                self.reference_label.setText("尚未导入底片")
+                self.reference_label.show_name("尚未导入底片")
 
     def _reference_options(self) -> None:
         if self.page:
@@ -911,7 +1151,7 @@ class LayoutDialog(QDialog):
         self._filter_assets()
         self.error_button.setVisible(bool(self.asset_errors))
         self.error_button.setText(f"查看 {len(self.asset_errors)} 项读取问题")
-        self._refresh_layers(self._index())
+        self._refresh_layers(self._selection())
 
     def _add_image_item(self, asset, image):
         image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel()
@@ -920,8 +1160,7 @@ class LayoutDialog(QDialog):
         item = QListWidgetItem(asset.name)
         item.setData(ASSET_ROLE, asset)
         item.setToolTip(f"{asset.path}\n{image.width()} × {image.height()}")
-        thumbnail = image.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        item.setIcon(QIcon(QPixmap.fromImage(thumbnail)))
+        item.setIcon(asset_icon(image))
         self.assets.addItem(item)
         return item
 
@@ -984,6 +1223,9 @@ class LayoutDialog(QDialog):
 
     @staticmethod
     def _remaining_index(layers, index, assets):
+        if isinstance(index, tuple):
+            mapped = (LayoutDialog._remaining_index(layers, i, assets) for i in index)
+            return tuple(i for i in mapped if i >= 0)
         if index < 0 or index >= len(layers):
             return -1
         if layers[index].kind == "image" and layers[index].asset in assets:
@@ -1030,7 +1272,7 @@ class LayoutDialog(QDialog):
         question.exec()
         if question.clickedButton() is not confirm:
             return
-        selected = self._remaining_index(self.page.layers, self._index(), assets) if self.page else -1
+        selected = self._remaining_index(self.page.layers, self._selection(), assets) if self.page else -1
         try:
             self.project.delete_imports(assets)
         except (OSError, ValueError) as exc:
@@ -1132,19 +1374,16 @@ class LayoutDialog(QDialog):
                                      align="CENTER", parent=parent.key if parent else ""))
 
     def _insertion_parent(self):
-        index = self._index()
-        if index >= 0:
-            selected = self.page.layers[index]
+        indices = self._selection()
+        if len(indices) == 1:
+            selected = self.page.layers[indices[0]]
             return selected if selected.kind == "container" else self.page.container(selected.parent)
+        if can_group(self.page, indices):
+            return self.page.container(self.page.layers[indices[0]].parent)
         return None
 
     def _add_layer(self, asset: Asset, x: int, y: int) -> None:
-        parent = next((layer for layer in reversed(self.page.layers)
-                       if layer.kind == "container" and layer.visible and layer.opacity
-                       and layer.x <= x < layer.x + layer.width and layer.y <= y < layer.y + layer.height), None)
-        self._append_layer(Layer(asset, x - parent.x if parent else x,
-                                 y - parent.y if parent else y, align="CENTER",
-                                 parent=parent.key if parent else ""))
+        self._append_layer(self.page.image_at(asset, x, y))
 
     def _append_layer(self, layer):
         self._finish_pending_fields()
@@ -1301,6 +1540,8 @@ class LayoutDialog(QDialog):
         ready = self._auto_text_ready(layer)
         self.copy_coords.setEnabled(ready)
         self.copy_code.setEnabled(ready)
+        self.offset_x.setEnabled(ready)
+        self.offset_y.setEnabled(ready)
         message = self.canvas.fonts.describe(layer.font_symbol, layer.text)
         if not ready:
             message += " · 自动宽高不可计算，请检查字体和内容长度"
@@ -1343,16 +1584,23 @@ class LayoutDialog(QDialog):
         self._changed()
 
     def _index(self) -> int:
-        item = self.layers.currentItem()
-        return item.data(ASSET_ROLE) if self.page and item else -1
+        indices = self._selection()
+        return indices[0] if len(indices) == 1 else -1
+
+    def _selection(self):
+        if not self.page:
+            return ()
+        return tuple(sorted(item.data(ASSET_ROLE) for item in self.layers.selectedItems()))
 
     def _snapshot(self):
-        return [replace(layer) for layer in self.page.layers], self._index()
+        return [replace(layer) for layer in self.page.layers], self._selection()
 
     def _remember_layers(self) -> None:
+        self._push_history(self.page.id, self._snapshot())
+
+    def _push_history(self, page_id, snapshot):
         self.typing_timer.stop()
-        page_id = self.page.id
-        self.undo_history.setdefault(page_id, deque(maxlen=60)).append(self._snapshot())
+        self.undo_history.setdefault(page_id, deque(maxlen=60)).append(snapshot)
         self.redo_history.pop(page_id, None)
         self._update_history_buttons()
 
@@ -1376,7 +1624,8 @@ class LayoutDialog(QDialog):
         self._changed()
         self.canvas.setFocus()
 
-    def _refresh_layers(self, selected: int = -1) -> None:
+    def _refresh_layers(self, selected: int | tuple[int, ...] = -1) -> None:
+        selected = (selected,) if isinstance(selected, int) else selected
         with QSignalBlocker(self.layers):
             self.layers.clear()
             if self.page:
@@ -1397,14 +1646,80 @@ class LayoutDialog(QDialog):
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
                     self.layers.addItem(item)
-                if 0 <= selected < len(self.page.layers):
-                    self.layers.setCurrentRow(indices.index(selected))
+                for i in selected:
+                    if i in indices:
+                        self.layers.setCurrentRow(indices.index(i), QItemSelectionModel.Select)
         self._select_layer()
 
     def _refresh_canvas(self) -> None:
-        self.canvas.configure(self.page, self.images, self.reference, self._index())
+        selected = self._selection()
+        self.canvas.configure(self.page, self.images, self.reference,
+                              selected[0] if selected else -1, selection=selected)
+        self._refresh_tools()
+
+    def _toggle_anchor(self, index):
+        target = "selection" if self.canvas.anchor_layer == index else index
+        row = self.align_target.findData(target)
+        if row >= 0:
+            self.align_target.setCurrentIndex(row)
+
+    def _target_changed(self, *_):
+        self._refresh_tools()
+        self.canvas.update()
+
+    def _refresh_tools(self):
+        selected = self.canvas.selection
+        multiple = len(selected) > 1
+        layer = self.page.layers[selected[0]] if selected else None
+        editing = self.canvas.editing_pivot
+        same_parent = can_group(self.page, selected)
+        signature = (self.page.id, selected, tuple(self.page.layers[i].title for i in selected)) if multiple else None
+        if signature != self._target_selection:
+            retain = (multiple and self._target_selection and self._target_selection[0] == self.page.id
+                      and self.canvas.anchor_layer in selected)
+            self._target_selection = signature
+            with QSignalBlocker(self.align_target):
+                self.align_target.clear()
+                if multiple:
+                    self.align_target.addItem("选区外框", "selection")
+                    self.align_target.addItem("整组对齐到所属 page" if layer.parent else "整组对齐到画布", "parent")
+                    for i in selected:
+                        name = f"固定 {i + 1} · {self.page.layers[i].title}"
+                        self.align_target.addItem(self.align_target.fontMetrics().elidedText(name, Qt.ElideMiddle, 200), i)
+                        self.align_target.setItemData(self.align_target.count() - 1, name, Qt.ToolTipRole)
+                    if retain:
+                        self.align_target.setCurrentIndex(self.align_target.findData(self.canvas.anchor_layer))
+        target = self.align_target.currentData() if multiple and same_parent else "selection"
+        pinned = isinstance(target, int)
+        self.canvas.anchor_layer = target if pinned else None
+        for bar in self.target_bar, self.line_bar:
+            bar.setVisible(multiple)
+            bar.setEnabled(same_parent and not editing)
+        self.alignment_bar.setVisible(bool(selected))
+        self.alignment_bar.setEnabled(same_parent and not editing)
+        self.alignment_bar.set_target(multiple, bool(layer and layer.parent), target, self.canvas.snap_options.visible)
+        self.spacing_bar.setVisible(multiple)
+        self.spacing_bar.setEnabled(same_parent and len(selected) >= 3)
+        self.match.setEnabled(bool(layer and not multiple and layer.kind == "image" and
+                                   layer.asset in self.images and not editing and not self.reference.isNull()))
+        if multiple:
+            for button in self.space_x, self.space_y:
+                button.setToolTip("至少三个图层，均分间距并保持黄色参考层不动。" if pinned else
+                                  "至少三个图层，保持两端不动，均分图层间的空隙。")
+            if not same_parent:
+                hint = "所选图层分属不同父级。请选择同一画布或同一 page 中的图层。"
+            elif pinned:
+                hint = "对齐或排列时，黄色参考层保持原位。"
+            else:
+                hint = "按指定间距排成行列，或选中三层以上均分现有间距。"
+            self.layer_empty.setText(f"已选 {len(selected)} 个图层\n{hint}")
+        else:
+            self.layer_empty.setText("选中图层查看属性。Ctrl 点击多选，可一起移动和对齐。")
 
     def _select_layer(self, *_args) -> None:
+        selected = self.layers.selectedItems()
+        if len(selected) == 1 and self.layers.currentItem() is not selected[0]:
+            self.layers.setCurrentItem(selected[0], QItemSelectionModel.NoUpdate)
         self.move_fields_timer.stop()
         self.typing_timer.stop()
         self._end_arc_slide()
@@ -1416,18 +1731,50 @@ class LayoutDialog(QDialog):
         self._finish_pending_fields()
         row = next((r for r in range(self.layers.count())
                     if self.layers.item(r).data(ASSET_ROLE) == index), -1)
-        self.layers.setCurrentRow(row)
+        self.layers.setCurrentRow(row, QItemSelectionModel.ClearAndSelect)
+
+    def _toggle_layer_selection(self, index):
+        self._finish_pending_fields()
+        for row in range(self.layers.count()):
+            if self.layers.item(row).data(ASSET_ROLE) == index:
+                self.layers.setCurrentRow(row, QItemSelectionModel.Toggle)
+                break
+
+    def _begin_canvas_move(self):
+        self.feedback.clear()
+        if self.canvas.dragging:
+            self.save_timer.stop()
+            self._drag_snapshot = self.page, self._snapshot()
+        else:
+            self._remember_layers()
+
+    def _finish_canvas_move(self):
+        # A cancelled gesture or a return to the starting position should not
+        # consume an undo step or clear a previously available redo.
+        if self._drag_snapshot is not None:
+            page, snapshot = self._drag_snapshot
+            self._drag_snapshot = None
+            if page.layers != snapshot[0]:
+                self._push_history(page.id, snapshot)
+                self._changed()
+            elif self.project.dirty:
+                self.save_timer.start()
+        self._sync_move_fields()
+        self._update_canvas_hint()
 
     def _canvas_move(self, index: int, x: int, y: int) -> None:
         layer = self.page.layers[index]
-        self.canvas.move_damage(index, x - layer.x, y - layer.y)
-        layer.x, layer.y = x, y
+        dx, dy = x - layer.x, y - layer.y
+        for i in self.canvas.selection:
+            self.canvas.move_damage(i, dx, dy)
+            self.page.layers[i].x += dx
+            self.page.layers[i].y += dy
         if self.canvas.dragging:
             if not self.move_fields_timer.isActive():
                 self.move_fields_timer.start()
         else:
             self._sync_move_fields()
-        self._changed()
+            self._changed()
 
     def _sync_move_fields(self):
         self.move_fields_timer.stop()
@@ -1590,6 +1937,7 @@ class LayoutDialog(QDialog):
         can_pick = is_image and valid and layer.visible and (not parent or parent.visible)
         if not can_pick and self.canvas.editing_pivot:
             self.canvas.set_pivot_edit(False)
+        self._refresh_tools()
         self._update_history_buttons()
         self.details_scroll.setVisible(layer is not None)
         self.layer_empty.setVisible(layer is None)
@@ -1599,16 +1947,7 @@ class LayoutDialog(QDialog):
             self.layers.setMaximumHeight(max(52, rows * self.layers.sizeHintForRow(0) + 6))
         else:
             self.layers.setMaximumHeight(16777215)
-        if not self.page:
-            self.canvas_hint.setText("")
-        elif not self.page.layers:
-            self.canvas_hint.setText("拖入素材库或文件夹中的图片，或双击素材放到画布中心。")
-        elif layer is None:
-            self.canvas_hint.setText("点击画布中的素材或右侧图层，即可编辑属性。")
-        elif self.canvas.editing_pivot:
-            self.canvas_hint.setText("按原图尺寸显示。点击或拖动十字设置支点，再点「完成选点」查看旋转效果。")
-        else:
-            self.canvas_hint.setText("方向键移动 1 px，Shift 加速到 10 px。Ctrl + 滚轮缩放，中键拖动画布。")
+        self._update_canvas_hint()
         for widget in (self.x, self.y, self.scale, self.layer_opacity,
                        self.rotation, self.align, self.remove, self.duplicate):
             widget.setEnabled(layer is not None)
@@ -1667,7 +2006,10 @@ class LayoutDialog(QDialog):
                 self.align.setCurrentIndex(self.align.findData(layer.align))
         self.original.clear()
         self.bounds.clear()
-        self.offset.clear()
+        for field in (self.offset_x, self.offset_y):
+            field.setEnabled(valid and ready)
+            if not valid:
+                field.clear()
         if valid:
             self._show_geometry(layer)
 
@@ -1678,7 +2020,19 @@ class LayoutDialog(QDialog):
         parent = self.page.container(layer.parent)
         self.bounds.setText(f"({x + (parent.x if parent else 0)}, {y + (parent.y if parent else 0)}) · {w} × {h}")
         dx, dy = alignment_offset(self.page, layer, width, height)
-        self.offset.setText(f"{dx}, {dy}")
+        for field, offset, pos in ((self.offset_x, dx, layer.x), (self.offset_y, dy, layer.y)):
+            with QSignalBlocker(field):
+                field.setRange(offset - pos - POSITION_LIMIT, offset - pos + POSITION_LIMIT)
+                field.setValue(offset)
+
+    def _edit_offset(self, *_args):
+        index = self._index()
+        if index < 0:
+            return
+        layer = self.page.layers[index]
+        dx, dy = alignment_offset(self.page, layer, *layer.size(self.images))
+        self._apply_positions({index: (layer.x + self.offset_x.value() - dx,
+                                       layer.y + self.offset_y.value() - dy)})
 
     def _edit_layer(self, *_args) -> None:
         index = self._index()
@@ -1696,6 +2050,8 @@ class LayoutDialog(QDialog):
 
     def _reorder(self, step: int) -> None:
         index = self._index()
+        if index < 0:
+            return
         layers = self.page.layers
         siblings = self.page.siblings(layers[index].parent)
         target = siblings[siblings.index(index) + step]
@@ -1706,6 +2062,8 @@ class LayoutDialog(QDialog):
 
     def _remove_layer(self) -> None:
         index = self._index()
+        if index < 0:
+            return
         self._remember_layers()
         removed = self.page.layers.pop(index)
         if removed.kind == "container":
