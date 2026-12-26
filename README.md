@@ -62,7 +62,7 @@ python -m studio.app --workspace "D:\我的工程"
 | M 测距 | 拖出两点，查看横纵差和距离。Ctrl+C 复制测量结果 |
 | I 取色 | 从底片点击复制 RGB，按住 Shift 点击复制 #RRGGBB |
 
-「贴合底片」只平移单张图片，横纵各搜索 ±24 个设备像素。找不到可靠的唯一位置时保留原坐标。**Esc** 可取消拖动或退出工具，**Ctrl+Z** 可撤销贴合或成组排列。
+「贴合底片」仅处理选中的一张图片。先在附近 ±24 px 搜索，再扩大到画布或所属 page 的可见范围。明确的匹配会自动贴合，多个相似位置或局部差异较大时会打开核对窗口。按 **Shift+A** 可主动核对，选择位置、调节叠加透明度或微调 X/Y，确认后才移动。保留现有缩放、旋转、支点和定位基准。**Esc** 可取消，**Ctrl+Z** 可撤销贴合或成组排列。
 
 吸附的间距判断与落点复核参考了 [Excalidraw](https://github.com/excalidraw/excalidraw/blob/master/packages/excalidraw/snapping.ts) 和 [tldraw](https://github.com/tldraw/tldraw/blob/main/packages/editor/src/lib/editor/managers/SnapManager/BoundsSnaps.ts)。对齐参照参考了 [Inkscape](https://inkscape-manuals.readthedocs.io/en/latest/align-and-distribute.html)。底片贴合借鉴了 [OpenCV 的掩膜模板匹配](https://docs.opencv.org/4.x/df/dfb/group__imgproc__object.html)和 [Ceres 的鲁棒损失函数](https://ceres-solver.readthedocs.io/latest/nnls_modeling.html#lossfunction)，使用现有 Qt 和 Pillow 实现。
 

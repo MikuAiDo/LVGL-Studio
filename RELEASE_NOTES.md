@@ -1,21 +1,11 @@
-# LVGL Studio v1.3.0 · 吸附与自动对齐
+# LVGL Studio v1.4.0 · 底片贴合与位置核对
 
-[下载 Windows x64 便携包](https://github.com/MikuAiDo/LVGL-Studio/releases/download/v1.3.0/LVGL_Studio_Windows_x64.zip)，解压整个文件夹后运行 `LVGL_Studio.exe`。已有项目可直接打开。升级前如需保留一份独立副本，可用「项目另存为」。
+[下载 Windows x64 便携包](https://github.com/MikuAiDo/LVGL-Studio/releases/download/v1.4.0/LVGL_Studio_Windows_x64.zip)，解压整个文件夹后运行 `LVGL_Studio.exe`。已有项目可直接打开。
 
-## 拖动时看落点和间距
+- **按 A 贴合底片**。先在所选图片附近 ±24 像素内匹配，未命中时搜索画布或所属 page 的可见区域。明确匹配后自动移动。
+- **按 Shift+A 核对位置**。查看底片位置与局部叠加，切换候选、调节预览透明度或微调 X/Y。确认前不会移动图层，取消后保留原位。
+- 改进了半透明图标、文字遮挡、圆屏边缘裁切和超出画布的切片匹配。遇到相似图案或不确定的位置时，会提示核对或保留原位。
 
-- 从素材库拖入图片时，松手前就能看到预览、局部坐标和所属 page。粉色线标记对齐位置，绿色标尺显示同排或同列的间距。
-- 点「吸附」旁的箭头，选择吸附对象和 2、4、7 px 三档距离。按 S 开关吸附，按住 Alt 临时暂停，Shift 锁定拖动方向。
-- 图片带透明留白时，可以从「按外框」切到「按图案」，按可见像素吸附和对齐。原图尺寸、旋转支点和 LVGL 定位基准保持不变。
+贴合只调整所选图片的位置，保留缩放、旋转、支点和 LVGL 定位基准。若切片和底片中图案的大小不同，请先调整缩放。按 Ctrl+Z 可撤销。
 
-## 多选排列与底片贴合
-
-- Ctrl 点击多选同级控件，再单击其中一个控件即可固定黄色参考层。输入间距后可排成一行或一列，三个以上控件也能均分已有空隙。整组操作可一次撤销。
-- 选中图片，拖到目标附近按 A，在横纵各 ±24 个设备像素内贴合底片。优化了文字遮挡和相近图标的判断，无法可靠定位时保留原位。按住 D 查看像素差异。
-
-## 批量建页与校对
-
-- 通过「项目 → 从切片文件夹新建」批量导入底片和切片，按 Ctrl+P 浏览页面缩略图或筛选尚未布局的页面。
-- 按 M 测距，按 I 从底片取色。坐标和 LVGL 对齐偏移均可在右侧直接编辑。
-
-[完整使用说明](https://github.com/MikuAiDo/LVGL-Studio/blob/v1.3.0/packaging/README_PORTABLE.md)
+[使用说明](https://github.com/MikuAiDo/LVGL-Studio/blob/v1.4.0/packaging/README_PORTABLE.md)

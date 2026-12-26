@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from studio.layout_canvas import LayoutCanvas
-from studio.layout_match import match_reference
+from studio.layout_match import match_reference, reference_placements, ReviewNeeded
 from studio.layout_project import Asset, Layer, Page
 
 
@@ -177,3 +177,68 @@ class LayoutMatchTests(unittest.TestCase):
         self.ref = QImage()
         with self.assertRaises(ValueError):
             self.match()
+
+    def test_full_page_finds_far_icon_but_honours_explicit_local_radius(self):
+        with QPainter(self.ref) as painter:
+            painter.drawImage(168, 137, self.sprite)
+        before = deepcopy(self.page)
+        with self.assertRaises(ValueError):
+            self.match(radius=24)
+        self.assertEqual(self.match(), (168, 137))
+        self.assertEqual(self.page, before)
+
+    def test_duplicate_distant_icons_require_confirmation(self):
+        with QPainter(self.ref) as painter:
+            painter.drawImage(46, 64, self.sprite)
+            painter.drawImage(162, 142, self.sprite)
+        with self.assertRaises(ReviewNeeded) as ex:
+            self.match()
+        self.assertEqual({(p.x, p.y) for p in ex.exception.choices[:2]}, {(46, 64), (162, 142)})
+        self.assertEqual((self.layer.x, self.layer.y), (80, 90))
+
+    def test_full_page_uses_parent_local_coordinates_and_skips_outside_copy(self):
+        parent = Layer(kind="container", key="page_1", x=52, y=61, width=114, height=100)
+        self.page.layers.insert(0, parent)
+        self.layer.parent = parent.key
+        with QPainter(self.ref) as painter:
+            painter.drawImage(177, 103, self.sprite)
+            painter.drawImage(62, 75, self.sprite)
+        self.assertEqual(self.match(), (10, 14))
+
+    def test_low_alpha_fade_has_a_distinct_peak_on_a_flat_backing(self):
+        self.ref.fill(QColor(12, 16, 19))
+        faint = solid(81, 4, Qt.transparent)
+        for x in range(1, 80):
+            faint.setPixelColor(x, 1, QColor(255, 255, 255, 76 - abs(x - 40)))
+            faint.setPixelColor(x, 2, QColor(255, 255, 255, 42 - abs(x - 40)))
+        self.images[self.asset] = faint
+        with QPainter(self.ref) as painter:
+            painter.drawImage(42, 150, faint)
+        pts = reference_placements(self.page, 0, self.images, self.ref)
+        self.assertEqual((pts[0].x, pts[0].y), (42, 150))
+
+    def test_partial_clip_keeps_negative_coordinates_and_requires_review(self):
+        self.page.shape = "square"
+        with QPainter(self.ref) as painter:
+            painter.drawImage(-10, 100, self.sprite)
+        with self.assertRaises(ReviewNeeded) as ex:
+            self.match()
+        point = ex.exception.choices[0]
+        self.assertEqual((point.x, point.y), (-10, 100))
+
+    def test_large_display_refines_distant_small_icon_to_one_pixel(self):
+        self.page.width, self.page.height, self.page.shape = 1920, 1080, "square"
+        self.ref = solid(1920, 1080, "#080808")
+        with QPainter(self.ref) as painter:
+            painter.drawImage(1863, 123, self.sprite)
+        self.assertEqual(self.match(), (1863, 123))
+
+    def test_scaled_rotated_far_match_uses_rendered_pivot_and_source_position(self):
+        from studio.layout_bounds import render_sprite
+        self.layer.scale = 205
+        self.layer.rotation = -324
+        self.layer.pivot_x, self.layer.pivot_y = 23, 2
+        sprite, left, top = render_sprite(self.layer, self.sprite, 1)
+        with QPainter(self.ref) as painter:
+            painter.drawImage(left + 55, top - 30, sprite)
+        self.assertEqual(self.match(), (135, 60))

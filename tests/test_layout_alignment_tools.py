@@ -13,6 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from studio.app import LayoutWindow, ProjectSession
+from studio.layout_match_dialog import PlacementDialog
 from studio.layout_project import Layer, LayoutProject, Page, drawn_bounds
 
 
@@ -170,6 +171,32 @@ class AlignmentToolTests(unittest.TestCase):
         self.assertTrue(self.d.redo.isEnabled())
         self.d._set_reference(None)
         self.assertFalse(self.d.match.isEnabled())
+
+    def test_review_does_not_edit_until_confirm_and_supports_one_pixel_adjustment(self):
+        before = self.project.file.read_bytes()
+        QTest.keyClick(self.c, Qt.Key_A, Qt.ShiftModifier)
+        self.app.processEvents()
+        review = self.d.findChild(PlacementDialog)
+        self.assertTrue(review.isVisible())
+        self.assertEqual((review.preview.choice.x, review.preview.choice.y), (38, 48))
+        review.fields[0].stepUp()
+        review.opacity.setValue(0)
+        review.grab()
+        review.reject()
+        self.app.processEvents()
+        self.assertEqual((self.layer.x, self.layer.y), (25, 31))
+        self.assertFalse(self.d.undo.isEnabled())
+        self.assertEqual(before, self.project.file.read_bytes())
+        self.d._match_reference(review=True)
+        self.app.processEvents()
+        review = next(d for d in self.d.findChildren(PlacementDialog) if d.isVisible())
+        review.fields[1].stepDown()
+        review.accept()
+        self.app.processEvents()
+        self.assertEqual((self.layer.x, self.layer.y), (38, 47))
+        self.assertEqual(self.layer.opacity, 100)
+        self.d.undo.click()
+        self.assertEqual((self.page.layers[0].x, self.page.layers[0].y), (25, 31))
 
     def test_measure_color_and_wheel_during_drag_never_displace_layer(self):
         for key in (Qt.Key_M, Qt.Key_I):

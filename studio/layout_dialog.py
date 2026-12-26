@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 
 from .layout_assets import scan_c_images
 from .layout_arrange import arrange_positions, can_group
-from .layout_match import match_reference
+from .layout_match import match_reference, reference_placements, ReviewNeeded
+from .layout_match_dialog import PlacementDialog
 from .page_gallery import PageGallery
 from .layout_tools import AlignmentBar, ReferenceLabel, SnapMenu, asset_icon, tool_button
 from .layout_canvas import ASSET_ROLE, ZOOM_LEVELS, AssetList, CanvasScrollArea, LayoutCanvas
@@ -157,7 +158,7 @@ class LayoutDialog(QDialog):
         self.color_pick.clicked.connect(lambda on: self._probe_mode("color" if on else ""))
         self.canvas.probe.mode_changed.connect(self._probe_changed)
         self.canvas.probe.feedback.connect(self._notify)
-        self.match = tool_button("match", "贴合底片", "先将图片拖到目标附近，再点击寻找匹配位置（A）\n在横纵各 ±24 px 的范围内查找，保留缩放和旋转")
+        self.match = tool_button("match", "贴合底片", "A 优先贴合附近的图案，失败时扩大到所属 page 或画布\nShift+A 查看候选位置。仅移动选中图片，保留缩放和旋转。")
         self.match.clicked.connect(self._match_reference)
         self.assist_tools = (self.snap, self.guides, self.measure, self.color_pick, self.match)
         reference_actions.insertSpacing(2, 8)
@@ -499,6 +500,10 @@ class LayoutDialog(QDialog):
         self.copy_bar.setLayout(copy_buttons)
         panel.addWidget(self.copy_bar)
         for widget in (self.canvas, self.layers):
+            review = QShortcut(QKeySequence("Shift+A"), widget)
+            review.setContext(Qt.WidgetShortcut)
+            review.setAutoRepeat(False)
+            review.activated.connect(lambda: self._match_reference(review=True))
             for key, tool in zip(("S", "G", "M", "I", "A"), self.assist_tools):
                 shortcut = QShortcut(QKeySequence(key), widget)
                 shortcut.setContext(Qt.WidgetShortcut)
@@ -657,19 +662,46 @@ class LayoutDialog(QDialog):
             text = "点击选中，Ctrl 点击多选。Ctrl + 滚轮缩放，中键平移。"
         self.canvas_hint.setText(text)
 
-    def _match_reference(self):
+    def _match_reference(self, checked=False, *, review=False):
         self.canvas.setFocus()
         self.canvas.probe.set_mode("")
         self._finish_pending_fields()
         index = self._index()
-        if index < 0 or self.canvas.editing_pivot:
+        if index < 0 or self.canvas.editing_pivot or not self.match.isEnabled():
             return
         layer = self.page.layers[index]
+        QApplication.setOverrideCursor(Qt.BusyCursor)
         try:
-            x, y = match_reference(self.page, index, self.images, self.reference)
+            if review:
+                choices = reference_placements(self.page, index, self.images, self.reference)
+            else:
+                pos = match_reference(self.page, index, self.images, self.reference)
+                self._apply_match(index, *pos)
+                return
+        except ReviewNeeded as uncertain:
+            choices = uncertain.choices
         except ValueError as exc:
             self._notify(str(exc))
             return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not choices:
+            self._notify("没有可靠的匹配位置，请核对图片状态、缩放和角度。")
+            return
+        dialog = PlacementDialog(self, layer, choices)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+
+        def apply_choice():
+            if self._index() == index and self.page.layers[index] is layer:
+                point = dialog.preview.choice
+                self._apply_match(index, point.x, point.y)
+
+        dialog.accepted.connect(apply_choice)
+        dialog.finished.connect(lambda: self.canvas.setFocus())
+        dialog.open()
+
+    def _apply_match(self, index, x, y):
+        layer = self.page.layers[index]
         dx, dy = x - layer.x, y - layer.y
         if self._apply_positions({index: (x, y)}):
             self._notify(f"已贴合底片   ΔX {dx:+d}   ΔY {dy:+d}   ·   Ctrl+Z 撤销")
@@ -723,7 +755,7 @@ class LayoutDialog(QDialog):
             "按住空格　查看底片　　按住 P　只看布局　　按住 D　看差异\n"
             "S　吸附开关　　G　中心线和像素网格\n"
             "Shift 拖动　沿单轴　　Alt 拖动　暂停吸附，可拖选中层的透明处\n"
-            "A　图片贴合底片　　M　测距　　I　底片取色\n"
+            "A　贴合底片　　Shift+A　核对位置　　M　测距　　I　底片取色\n"
             "Esc　退出工具、取消拖动或清除选择\n\n"
             "图层\n"
             "Ctrl 点击　多选图层　　Shift 点击图层列表　连续选择\n"
